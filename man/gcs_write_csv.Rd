@@ -4,7 +4,14 @@
 \alias{gcs_write_csv}
 \title{Write a CSV file to Google Cloud Storage}
 \usage{
-gcs_write_csv(data, bucket, object, meta = FALSE)
+gcs_write_csv(
+  data,
+  bucket,
+  object,
+  meta = FALSE,
+  overwrite = TRUE,
+  token = gcs_token()
+)
 }
 \arguments{
 \item{data}{A data frame to write to GCS.}
@@ -16,6 +23,10 @@ the bucket (e.g., "folder/subfolder/filename.csv").}
 
 \item{meta}{Logical. If \code{TRUE}, returns a list with object metadata. If \code{FALSE}
 (default), returns the GCS path invisibly.}
+
+\item{overwrite}{Logical. If \code{FALSE}, stop when the object already exists.}
+
+\item{token}{A token from \code{\link[=gcs_token]{gcs_token()}} or an access token string.}
 }
 \value{
 If \code{meta = TRUE}, a list containing:
@@ -34,12 +45,11 @@ Writes a data frame to a CSV file in Google Cloud Storage using the arrow
 package. Optionally returns metadata about the uploaded object.
 }
 \details{
-This function uses arrow's CSV writer for efficient writing of data frames
-to GCS. The file is written directly to the specified GCS path without
-requiring temporary local storage.
+The data frame is serialized with \code{\link[arrow:write_csv_arrow]{arrow::write_csv_arrow()}} in memory and
+uploaded with \code{\link[=gcs_upload_raw]{gcs_upload_raw()}}. No temporary file is written.
 
-When \code{meta = TRUE}, the function retrieves and returns metadata about the
-uploaded object including:
+When \code{meta = TRUE}, the function returns the metadata from the upload
+response, including:
 \itemize{
 \item The GCS path
 \item MD5 hash for integrity verification
@@ -56,14 +66,9 @@ gcs_write_csv(mtcars, "my-project-data", "output/mtcars.csv")
 # Write and get metadata back
 meta <- gcs_write_csv(mtcars, "my-project-data", "output/mtcars.csv", meta = TRUE)
 print(meta$md5_hash)
-
-# Use with authentication
-gcs_auth_bucket("my-project-data")
-gcs_write_csv(my_data, "my-project-data", "processed/results.csv")
 }
 
 }
 \seealso{
-\code{\link[arrow:write_csv_arrow]{arrow::write_csv_arrow()}} for write options,
-\code{\link[googleCloudStorageR:gcs_get_object]{googleCloudStorageR::gcs_get_object()}} for metadata retrieval
+\code{\link[arrow:write_csv_arrow]{arrow::write_csv_arrow()}} for write options
 }

@@ -1,3 +1,29 @@
+# ojoutils (development version)
+
+## Breaking Changes
+
+- `gcs_read_csv()`, `gcs_write_csv()`, and `gcs_list_objects()` authenticate with a gargle token from `gcs_token()` instead of the global state that `gcs_auth_bucket()` sets, so `gcs_auth_bucket()` is no longer required before them. Each takes a new `token` argument, which defaults to `gcs_token()`. Writes and listings send httr2 requests instead of using arrow's GCS filesystem or `googleCloudStorageR`.
+
+## New Features
+
+- `gcs_token()` fetches a token with the `devstorage.read_write` scope for the GCS helpers.
+- `gcs_upload_raw()` and `gcs_download_raw()` transfer bytes. Requests make up to 5 attempts on status 408, 429, 500, 502, 503, and 504 and on dropped connections, which Google's retry strategy (<https://cloud.google.com/storage/docs/retry-strategy>) lists as transient. Errors include the message that GCS returned.
+- Transfers check their bytes with checksums, as Google's data validation guidance describes (<https://cloud.google.com/storage/docs/data-validation>). Uploads send the MD5 hash of the bytes in `X-Goog-Hash`, so GCS rejects bytes that changed in transit, and the upload stops with a message that says so. `gcs_download_raw()`, and the reads and `gcs_read_excel()` that use it, compare the bytes with the MD5 hash in the `x-goog-hash` response header, or with its CRC32C checksum when the object has no MD5 hash, and stop when they differ. CRC32C comes from digest (>= 0.6.33).
+- `gcs_read_parquet()`, `gcs_write_parquet()`, and `parquet_raw()` read and write Parquet. Reads stream through arrow's GCS filesystem with the token from `gcs_token()`, so they hold no copy of the object in memory and write nothing to disk. Writes serialize in memory.
+- `gcs_read_csv()` and `gcs_read_parquet()` pass `...` to `arrow::read_csv_arrow()` and `arrow::read_parquet()`, for example `col_select` to keep some columns or `as_data_frame = FALSE` to keep an Arrow Table. With `col_select`, a streamed Parquet read fetches only those columns' bytes from GCS.
+- When arrow was built without GCS support, the warning on load now describes the fallback instead of saying that GCS functions will not work: reads download each whole object into memory instead of streaming it, so large files need memory for the whole file and `col_select` does not reduce what is downloaded.
+- `gcs_read_excel()` reads an Excel worksheet from GCS. It downloads the workbook into memory and reads it with `fastexcel::read_excel()`, so no file touches disk. Pass `sheet` and other `fastexcel::read_excel()` arguments through `...`. fastexcel is in Suggests, and the `Remotes` field points at `anthonyokc/fastexcel`, so `pak` and `remotes` install it from GitHub.
+- `tar_gcs_parquet()` creates a target that writes Parquet to GCS and stores the object metadata.
+- `gcs_upload_raw()`, `gcs_write_csv()`, and `gcs_write_parquet()` accept `overwrite = FALSE`, which stops instead of replacing an existing object.
+
+## Deprecations
+
+- `gcs_read_csv()` still cleans column names by default, but it now warns that the cleaning is deprecated. ojoutils 0.5.0 moves the cleaning out of `gcs_read_csv()` and deprecates the `clean_names` argument, and a later release removes the argument. To keep clean names, pipe the result into `janitor::clean_names()`: `gcs_read_csv(bucket, object, clean_names = FALSE) |> janitor::clean_names()`. Passing `clean_names = FALSE` gets the 0.5.0 behavior now and does not warn in 0.4.0.
+
+## Bug Fixes
+
+- `tar_gcs_csv()` calls `ojoutils::gcs_write_csv()` with the package name, so the pipeline no longer needs to attach ojoutils.
+
 # ojoutils 0.3.1 (2026-12-02)
 
 - Changes reference to quarto templates to use updated `opi-` prefixed repo and template names

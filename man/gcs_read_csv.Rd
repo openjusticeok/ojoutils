@@ -4,7 +4,7 @@
 \alias{gcs_read_csv}
 \title{Read a CSV file from Google Cloud Storage}
 \usage{
-gcs_read_csv(bucket, object, clean_names = TRUE)
+gcs_read_csv(bucket, object, clean_names = TRUE, token = gcs_token(), ...)
 }
 \arguments{
 \item{bucket}{Character string. The name of the GCS bucket containing the file.}
@@ -12,40 +12,70 @@ gcs_read_csv(bucket, object, clean_names = TRUE)
 \item{object}{Character string. The path to the CSV file within the bucket.}
 
 \item{clean_names}{Logical. If \code{TRUE} (default), column names are cleaned
-using \code{\link[janitor:clean_names]{janitor::clean_names()}}. If \code{FALSE}, original column names are preserved.}
+with \code{\link[janitor:clean_names]{janitor::clean_names()}}, with a deprecation warning. If \code{FALSE},
+the names that the file stores are kept. See the Column names section.}
+
+\item{token}{A token from \code{\link[=gcs_token]{gcs_token()}} or an access token string.}
+
+\item{...}{Additional arguments passed to \code{\link[arrow:read_csv_arrow]{arrow::read_csv_arrow()}}, such
+as \code{col_select} or \code{as_data_frame}.}
 }
 \value{
-A data frame (tibble) containing the CSV data.
+A tibble, or an Arrow Table when \code{as_data_frame = FALSE}.
 }
 \description{
 Reads a CSV file from Google Cloud Storage into a data frame using the
-arrow package for efficient reading. Optionally cleans column names using
-janitor::clean_names().
+arrow package for efficient reading.
 }
 \details{
-This function uses arrow's CSV reader which is optimized for performance
-and can handle large files efficiently. The GCS path is constructed using
-glue for safe string interpolation.
-
-By default, column names are cleaned using janitor::clean_names() to convert
-them to snake_case and remove special characters. Set \code{clean_names = FALSE}
-to preserve original column names.
+When arrow was built with GCS support (\code{\link[arrow:arrow_with_gcs]{arrow::arrow_with_gcs()}}), arrow
+streams the object from GCS through its GCS filesystem, authenticated with
+\code{token}. The object is not copied into memory or written to disk, and
+arrow retries failed requests for up to 15 seconds. Without GCS support,
+the object is downloaded into memory with \code{\link[=gcs_download_raw]{gcs_download_raw()}} first (and
+ojoutils warns on load), which needs memory equal to the object size.
 }
+\section{Column names}{
+
+By default, \code{gcs_read_csv()} converts column names to snake_case with
+\code{\link[janitor:clean_names]{janitor::clean_names()}} and warns that this cleaning is deprecated.
+ojoutils 0.5.0 moves the cleaning out of \code{gcs_read_csv()}. To keep clean
+names, pipe the result into \code{\link[janitor:clean_names]{janitor::clean_names()}}. To get the 0.5.0
+behavior now, pass \code{clean_names = FALSE}, which keeps the names that the
+file stores and does not warn.
+}
+
 \examples{
 \dontrun{
-# Read a CSV and clean column names
-data <- gcs_read_csv("my-project-data", "raw/customers.csv")
-
-# Read a CSV preserving original column names
+# Keep the names that the file stores, as ojoutils 0.5.0 will
 data <- gcs_read_csv("my-project-data", "raw/customers.csv", clean_names = FALSE)
 
-# Use with gcs_auth_bucket for authenticated reading
-gcs_auth_bucket("my-project-data")
-data <- gcs_read_csv("my-project-data", "processed/sales_2024.csv")
+# Convert the column names to snake_case
+data <- gcs_read_csv(
+  "my-project-data",
+  "raw/customers.csv",
+  clean_names = FALSE
+) |>
+  janitor::clean_names()
+
+# Keep two columns. arrow still reads the whole CSV object.
+data <- gcs_read_csv(
+  "my-project-data",
+  "raw/customers.csv",
+  clean_names = FALSE,
+  col_select = c(customer_id, signup_date)
+)
+
+# Keep an Arrow Table instead of converting it to a tibble
+customer_table <- gcs_read_csv(
+  "my-project-data",
+  "raw/customers.csv",
+  clean_names = FALSE,
+  as_data_frame = FALSE
+)
 }
 
 }
 \seealso{
-\code{\link[arrow:read_csv_arrow]{arrow::read_csv_arrow()}} for reading options,
-\code{\link[janitor:clean_names]{janitor::clean_names()}} for name cleaning details
+\code{\link[arrow:read_csv_arrow]{arrow::read_csv_arrow()}} for reading options
 }

@@ -43,6 +43,7 @@
             arrow
             cli
             dbplyr
+            digest
             dplyr
             fs
             gargle
@@ -50,10 +51,14 @@
             gh
             glue
             googleCloudStorageR
+            httr2
             janitor
+            lifecycle
             lubridate
             nanoarrow
+            openssl
             processx
+            purrr
             quarto
             readr
             renv

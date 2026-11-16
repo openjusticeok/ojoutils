@@ -3,13 +3,17 @@
 #' @description
 #' Authenticates with Google Cloud Storage (GCS) using the gargle package for
 #' OAuth2 token fetching, then sets the specified bucket as the global bucket
-#' for subsequent GCS operations.
+#' for subsequent `googleCloudStorageR` operations.
 #'
 #' @details
 #' This function uses `gargle::token_fetch()` to obtain an OAuth2 token with
 #' cloud-platform scope, then authenticates with `googleCloudStorageR`. It sets
-#' the global bucket so that subsequent GCS operations don't need to specify
-#' the bucket parameter repeatedly.
+#' the global bucket so that subsequent `googleCloudStorageR` operations don't
+#' need to specify the bucket parameter repeatedly.
+#'
+#' The `gcs_read_*()`, `gcs_write_*()`, `gcs_list_objects()`, and transfer
+#' helpers in this package do not use this global state. They fetch their own
+#' token with [gcs_token()] or use the `token` argument.
 #'
 #' The function returns the bucket name invisibly, making it suitable for use
 #' in pipelines where you want to authenticate and continue processing.
@@ -41,54 +45,788 @@ gcs_auth_bucket <- function(bucket) {
   invisible(bucket)
 }
 
+# Token ======================================================================
+
+#' Fetch a token for Google Cloud Storage requests
+#'
+#' @description
+#' Fetches an OAuth2 token with `gargle::token_fetch()` for the GCS helpers in
+#' this package.
+#'
+#' @details
+#' `gargle::token_fetch()` tries its credential functions in order. Application
+#' default credentials come first, so the account that
+#' `gcloud auth application-default login` selected is used when it exists. To
+#' use another account, run that command for the other account, or pass the
+#' arguments that `gargle::token_fetch()` accepts through `...`.
+#'
+#' A token expires about one hour after it is fetched. Each GCS helper fetches
+#' a new token when its `token` argument is omitted. If you pass one token to
+#' many calls, fetch a new one before it expires.
+#'
+#' @param scopes Character vector of OAuth scopes. Defaults to
+#'   `"https://www.googleapis.com/auth/devstorage.read_write"`, which allows
+#'   object reads and writes and nothing else.
+#' @param ... Additional arguments passed to [gargle::token_fetch()], such as
+#'   `email`.
+#'
+#' @return A token object that the `token` argument of the GCS helpers accepts.
+#'
+#' @examples
+#' \dontrun{
+#' token <- gcs_token()
+#' gcs_list_objects("my-project-data", prefix = "raw/", token = token)
+#' }
+#'
+#' @export
+gcs_token <- function(
+  scopes = "https://www.googleapis.com/auth/devstorage.read_write",
+  ...
+) {
+  token <- gargle::token_fetch(scopes = scopes, ...)
+
+  if (is.null(token)) {
+    cli::cli_abort(c(
+      "Could not fetch a Google Cloud Storage token.",
+      "i" = "Run {.code gcloud auth application-default login}, or pass {.arg email} for a cached account."
+    ))
+  }
+
+  token
+}
+
+gcs_access_token <- function(token) {
+  if (rlang::is_string(token)) {
+    return(token)
+  }
+
+  access_token <- token$credentials$access_token
+
+  if (!rlang::is_string(access_token) || !nzchar(access_token)) {
+    cli::cli_abort(c(
+      "{.arg token} has no access token.",
+      "i" = "Pass a token from {.fn gcs_token} or an access token string."
+    ))
+  }
+
+  access_token
+}
+
+# Requests ===================================================================
+
+gcs_api_url <- "https://storage.googleapis.com/storage/v1"
+gcs_upload_url <- "https://storage.googleapis.com/upload/storage/v1"
+
+gcs_object_path <- function(bucket, object) {
+  check_gcs_location(bucket, object)
+
+  paste0(
+    "b/",
+    utils::URLencode(bucket, reserved = TRUE),
+    "/o/",
+    utils::URLencode(object, reserved = TRUE)
+  )
+}
+
+check_gcs_location <- function(bucket, object = NULL, call = rlang::caller_env()) {
+  if (!rlang::is_string(bucket) || !nzchar(bucket)) {
+    cli::cli_abort("{.arg bucket} must be a non-empty string.", call = call)
+  }
+
+  if (!is.null(object) && (!rlang::is_string(object) || !nzchar(object))) {
+    cli::cli_abort("{.arg object} must be a non-empty string.", call = call)
+  }
+
+  invisible(NULL)
+}
+
+# The transient errors in Google's Cloud Storage retry strategy
+# (https://cloud.google.com/storage/docs/retry-strategy) are "HTTP 408, 429,
+# and 5xx response codes" and "socket timeouts and TCP disconnects". Google's
+# own C++ client retries exactly 408, 429, 500, 502, 503, and 504, plus lost
+# connections, which gcs_request() retries with `retry_on_failure`.
+#
+# gargle::request_retry() retries 408, 429, 500, 502, and 503, and
+# googleAuthR's retryRequest() retries 408, 429, and every 5xx. ojoutils calls
+# neither, because both are built on httr and ojoutils sends requests with
+# httr2.
+#
+# Other 5xx statuses, such as 501 Not Implemented and 505 HTTP Version Not
+# Supported, refuse the request itself, so the same request fails again.
+gcs_is_transient <- function(resp) {
+  transient_statuses <- c(
+    408, # Request Timeout: a slow request timed out; a new one can finish.
+    429, # Too Many Requests: a rate limit, which clears after a wait.
+    500, # Internal Server Error: a temporary fault inside GCS.
+    502, # Bad Gateway: a Google front end could not reach a GCS server.
+    503, # Service Unavailable: GCS is overloaded or restarting.
+    504 # Gateway Timeout: a Google front end gave up waiting for a GCS server.
+  )
+
+  httr2::resp_status(resp) %in% transient_statuses
+}
+
+gcs_error_body <- function(resp) {
+  message <- tryCatch(
+    httr2::resp_body_json(resp)$error$message,
+    error = function(error) NULL
+  )
+
+  if (is.null(message)) {
+    return(NULL)
+  }
+
+  paste("GCS:", message)
+}
+
+gcs_request <- function(url, token, max_tries = 5) {
+  access_token <- gcs_access_token(token)
+
+  # `retry_on_failure` retries a dropped connection or a socket timeout, which
+  # Google's retry strategy lists as transient:
+  # https://cloud.google.com/storage/docs/retry-strategy
+  httr2::request(url) |>
+    httr2::req_auth_bearer_token(access_token) |>
+    httr2::req_retry(
+      max_tries = max_tries,
+      is_transient = gcs_is_transient,
+      retry_on_failure = TRUE
+    ) |>
+    httr2::req_error(body = gcs_error_body)
+}
+
+gcs_object_metadata <- function(bucket, object, resource) {
+  list(
+    path = paste0("gs://", bucket, "/", object),
+    md5_hash = resource$md5Hash,
+    generation = resource$generation,
+    size = resource$size,
+    updated = resource$updated
+  )
+}
+
+# Checksums ==================================================================
+
+# MD5 hash and CRC32C checksum in the base64 form that GCS uses in `md5Hash`,
+# `crc32c`, and the `X-Goog-Hash` header:
+# https://cloud.google.com/storage/docs/data-validation
+gcs_md5 <- function(bytes) {
+  openssl::md5(bytes) |>
+    openssl::base64_encode()
+}
+
+# The `X-Goog-Hash` value that asks GCS to check an upload against its MD5 hash.
+gcs_md5_header <- function(bytes) {
+  md5_hash <- gcs_md5(bytes)
+
+  paste0("md5=", md5_hash)
+}
+
+# digest returns the CRC32C (Castagnoli) checksum as 8 hexadecimal digits;
+# GCS encodes its 4 big-endian bytes in base64.
+gcs_crc32c <- function(bytes) {
+  crc_hex <- digest::digest(bytes, algo = "crc32c", serialize = FALSE)
+  byte_starts <- c(
+    1,
+    3,
+    5,
+    7
+  )
+
+  substring(crc_hex, byte_starts, byte_starts + 1) |>
+    strtoi(base = 16L) |>
+    as.raw() |>
+    openssl::base64_encode()
+}
+
+# The hashes in a response's `x-goog-hash` headers, such as
+# `crc32c=n03x6A==,md5=Ojk9c3dhfxgoKVVHYwFbHQ==`, as a list with `md5` and
+# `crc32c`. A hash that GCS did not send is NULL.
+gcs_response_hashes <- function(resp) {
+  headers_list <- httr2::resp_headers(resp)
+  header_names <- names(headers_list) |>
+    tolower()
+  is_hash_header <- header_names == "x-goog-hash"
+  hash_pairs <- headers_list[is_hash_header] |>
+    unlist(use.names = FALSE) |>
+    as.character() |>
+    strsplit(",", fixed = TRUE) |>
+    unlist(use.names = FALSE) |>
+    trimws()
+  hash_names <- sub("=.*$", "", hash_pairs)
+  hash_values <- sub("^[^=]*=", "", hash_pairs)
+
+  list(
+    md5 = hash_values[hash_names == "md5"][1],
+    crc32c = hash_values[hash_names == "crc32c"][1]
+  ) |>
+    purrr::map(function(hash_value) {
+      if (is.na(hash_value)) {
+        return(NULL)
+      }
+
+      hash_value
+    })
+}
+
+# Compares downloaded bytes with the hash that GCS sent, as Google's data
+# validation guidance recommends:
+# https://cloud.google.com/storage/docs/data-validation
+# The MD5 hash comes first; a composite object has only a CRC32C checksum.
+# Without either hash, nothing is checked. GCS hashes the bytes it stores, so
+# an object stored with a content encoding such as gzip, which GCS may serve
+# decompressed, cannot be checked either.
+check_gcs_download_hash <- function(resp, object_bytes, bucket, object) {
+  stored_encoding <- httr2::resp_header(
+    resp,
+    "x-goog-stored-content-encoding",
+    default = "identity"
+  )
+
+  if (stored_encoding != "identity") {
+    return()
+  }
+
+  hash_list <- gcs_response_hashes(resp)
+
+  if (!is.null(hash_list$md5)) {
+    hash_name <- "MD5 hash"
+    expected_hash <- hash_list$md5
+    received_hash <- gcs_md5(object_bytes)
+  } else if (!is.null(hash_list$crc32c)) {
+    hash_name <- "CRC32C checksum"
+    expected_hash <- hash_list$crc32c
+    received_hash <- gcs_crc32c(object_bytes)
+  } else {
+    return()
+  }
+
+  if (!identical(received_hash, expected_hash)) {
+    cli::cli_abort(c(
+      "The bytes downloaded from {.val {object}} in bucket {.val {bucket}} do not match the {hash_name} that GCS sent.",
+      "i" = "The bytes changed in transit. Download the object again."
+    ))
+  }
+
+  invisible(NULL)
+}
+
+# GCS answers 400 and stores nothing when the MD5 hash in `X-Goog-Hash` does
+# not match the bytes it received:
+# https://cloud.google.com/storage/docs/data-validation
+# Any other 400 keeps the error that GCS returned.
+stop_gcs_checksum_rejection <- function(error, bucket, object) {
+  gcs_message <- gcs_error_body(error$resp)
+
+  if (is.null(gcs_message) || !grepl("MD5", gcs_message, ignore.case = TRUE)) {
+    rlang::cnd_signal(error)
+  }
+
+  cli::cli_abort(
+    c(
+      "GCS rejected the upload of {.val {object}} to bucket {.val {bucket}}: the bytes it received do not match their MD5 hash.",
+      "i" = "The bytes changed in transit, and GCS stored nothing. Run the upload again."
+    ),
+    parent = error
+  )
+}
+
+# Raw Transfer ===============================================================
+
+#' Upload raw bytes to Google Cloud Storage
+#'
+#' @description
+#' Uploads a raw vector to one GCS object with a single media upload request.
+#'
+#' @details
+#' The request makes up to 5 attempts when GCS returns status 408, 429, 500,
+#' 502, 503, or 504, or when the connection drops or times out. These are the
+#' transient errors in Google's
+#' [retry strategy](https://cloud.google.com/storage/docs/retry-strategy).
+#' Any other error status stops with the message that GCS returned.
+#'
+#' The request sends the MD5 hash of `raw` in the `X-Goog-Hash` header, as
+#' Google's [data validation](https://cloud.google.com/storage/docs/data-validation)
+#' guidance describes. When the bytes that GCS receives do not match it, GCS
+#' answers 400 and stores nothing, and the function stops instead of retrying.
+#'
+#' If `overwrite = FALSE`, the request sends `ifGenerationMatch=0`. GCS then
+#' refuses the upload with status 412 when the object already exists, and the
+#' function stops.
+#'
+#' A single media upload holds the whole object in memory. GCS accepts media
+#' uploads up to 5 TiB, but large objects need memory equal to their size.
+#'
+#' @param raw Raw vector to upload.
+#' @param bucket Character string. The destination bucket.
+#' @param object Character string. The destination object name, such as
+#'   `"processed/profile.parquet"`.
+#' @param content_type Character string. The MIME type that GCS records for
+#'   the object.
+#' @param overwrite Logical. If `FALSE`, stop when the object already exists.
+#' @param token A token from [gcs_token()] or an access token string.
+#'
+#' @return A list with the `path`, `md5_hash`, `generation`, `size`, and
+#'   `updated` values that GCS returned for the new object.
+#'
+#' @examples
+#' \dontrun{
+#' charToRaw("hello") |>
+#'   gcs_upload_raw("my-project-data", "notes/hello.txt", "text/plain")
+#' }
+#'
+#' @export
+gcs_upload_raw <- function(
+  raw,
+  bucket,
+  object,
+  content_type = "application/octet-stream",
+  overwrite = TRUE,
+  token = gcs_token()
+) {
+  check_gcs_location(bucket, object)
+
+  if (!is.raw(raw)) {
+    cli::cli_abort("{.arg raw} must be a raw vector, not {.obj_type_friendly {raw}}.")
+  }
+
+  if (!rlang::is_bool(overwrite)) {
+    cli::cli_abort("{.arg overwrite} must be `TRUE` or `FALSE`.")
+  }
+
+  url <- paste0(
+    gcs_upload_url,
+    "/b/",
+    utils::URLencode(bucket, reserved = TRUE),
+    "/o"
+  )
+
+  # GCS checks the bytes against this MD5 hash before it stores them.
+  upload_hash <- gcs_md5_header(raw)
+  request <- gcs_request(url, token) |>
+    httr2::req_url_query(
+      uploadType = "media",
+      name = object
+    ) |>
+    httr2::req_headers(`X-Goog-Hash` = upload_hash) |>
+    httr2::req_body_raw(raw, type = content_type)
+
+  if (!overwrite) {
+    request <- request |>
+      httr2::req_url_query(ifGenerationMatch = 0)
+  }
+
+  resource <- tryCatch(
+    request |>
+      httr2::req_perform() |>
+      httr2::resp_body_json(),
+    httr2_http_400 = function(error) {
+      stop_gcs_checksum_rejection(error, bucket, object)
+    }
+  )
+
+  gcs_object_metadata(bucket, object, resource)
+}
+
+#' Download a Google Cloud Storage object as raw bytes
+#'
+#' @description
+#' Downloads the content of one GCS object into memory.
+#'
+#' @details
+#' The request makes up to 5 attempts when GCS returns status 408, 429, 500,
+#' 502, 503, or 504, or when the connection drops or times out. These are the
+#' transient errors in Google's
+#' [retry strategy](https://cloud.google.com/storage/docs/retry-strategy).
+#' Any other error status stops with the message that GCS returned.
+#'
+#' The function checks the downloaded bytes against the hash that GCS sends in
+#' the `x-goog-hash` header, as Google's
+#' [data validation](https://cloud.google.com/storage/docs/data-validation)
+#' guidance recommends: the MD5 hash when the object has one, and otherwise
+#' the CRC32C checksum, which is all that a composite object has. When they
+#' differ, the function stops. It checks nothing when GCS sends neither hash,
+#' or when the object is stored with a content encoding such as gzip, because
+#' GCS hashes the stored bytes and can serve them decompressed.
+#' @inheritParams gcs_upload_raw
+#' @param object Character string. The name of the object to download.
+#'
+#' @return A raw vector with the object content.
+#'
+#' @examples
+#' \dontrun{
+#' bytes <- gcs_download_raw("my-project-data", "notes/hello.txt")
+#' rawToChar(bytes)
+#' }
+#'
+#' @export
+gcs_download_raw <- function(bucket, object, token = gcs_token()) {
+  # Build the query into the string: req_url_query() re-parses the URL and
+  # decodes the %2F separators that the JSON API requires in object names.
+  object_path <- gcs_object_path(bucket, object)
+  url <- paste0(gcs_api_url, "/", object_path, "?alt=media")
+
+  resp <- gcs_request(url, token) |>
+    httr2::req_perform()
+
+  # A zero-byte object has no response body, and resp_body_raw() refuses one.
+  object_bytes <- if (httr2::resp_has_body(resp)) {
+    httr2::resp_body_raw(resp)
+  } else {
+    raw()
+  }
+
+  check_gcs_download_hash(resp, object_bytes, bucket, object)
+
+  object_bytes
+}
+
+# Reads =======================================================================
+
+# The source that the arrow readers read one object from. With GCS support,
+# arrow streams the object through its GCS filesystem, and checking what it
+# reads is arrow's job: ojoutils sees no bytes, and arrow often reads byte
+# ranges, which GCS's whole-object hashes cannot check
+# (https://cloud.google.com/storage/docs/data-validation). Without GCS
+# support, the object is downloaded into memory with gcs_download_raw(),
+# which checks its hash.
+gcs_read_source <- function(bucket, object, token) {
+  if (!arrow::arrow_with_gcs()) {
+    object_bytes <- gcs_download_raw(bucket, object, token = token)
+    return(object_bytes)
+  }
+
+  check_gcs_location(bucket, object)
+  filesystem <- gcs_arrow_filesystem(token)
+
+  paste0(bucket, "/", object) |>
+    filesystem$path()
+}
+
+# arrow's GCS filesystem, authenticated with the same token as the other
+# helpers instead of the credentials that arrow would look up itself. arrow
+# requires the expiry time: a gargle token records its lifetime in
+# `expires_in`, and a token string is given one hour, the lifetime of a Google
+# access token.
+gcs_arrow_filesystem <- function(token) {
+  token_lifetime <- if (rlang::is_string(token)) {
+    NULL
+  } else {
+    token$credentials$expires_in
+  }
+  lifetime_seconds <- if (is.null(token_lifetime)) {
+    3600
+  } else {
+    token_lifetime
+  }
+
+  arrow::GcsFileSystem$create(
+    access_token = gcs_access_token(token),
+    expiration = Sys.time() + lifetime_seconds
+  )
+}
+
+# Listing ====================================================================
+
+#' List objects in a Google Cloud Storage bucket
+#'
+#' @description
+#' Lists all object names in a GCS bucket, optionally filtered by a prefix.
+#' Returns a character vector of object names.
+#'
+#' @details
+#' The function requests up to 1,000 names per page and follows
+#' `nextPageToken` until GCS returns no further page, so the result includes
+#' every matching object.
+#'
+#' The prefix parameter can be used to filter results to objects within a
+#' specific "folder" or matching a specific pattern. Note that GCS uses a
+#' flat namespace, so prefixes simulate directory structures.
+#'
+#' @inheritParams gcs_upload_raw
+#' @param bucket Character string. The name of the GCS bucket to list objects from.
+#' @param prefix Character string (optional). A prefix to filter objects. Only
+#'   objects whose names begin with this prefix will be returned.
+#'
+#' @return A character vector of object names in the bucket. The vector is
+#'   empty when no object matches.
+#'
+#' @examples
+#' \dontrun{
+#' # List all objects in a bucket
+#' all_objects <- gcs_list_objects("my-project-data")
+#'
+#' # List objects in a specific "folder"
+#' csv_files <- gcs_list_objects("my-project-data", prefix = "raw/")
+#' }
+#'
+#' @export
+gcs_list_objects <- function(bucket, prefix = NULL, token = gcs_token()) {
+  check_gcs_location(bucket)
+
+  if (!is.null(prefix) && !rlang::is_string(prefix)) {
+    cli::cli_abort("{.arg prefix} must be `NULL` or a string.")
+  }
+
+  url <- paste0(
+    gcs_api_url,
+    "/b/",
+    utils::URLencode(bucket, reserved = TRUE),
+    "/o"
+  )
+
+  request <- gcs_request(url, token) |>
+    httr2::req_url_query(
+      prefix = prefix,
+      fields = "items(name),nextPageToken",
+      maxResults = 1000
+    )
+
+  pages <- httr2::req_perform_iterative(
+    request,
+    next_req = httr2::iterate_with_cursor(
+      param_name = "pageToken",
+      resp_param_value = function(resp) httr2::resp_body_json(resp)$nextPageToken
+    ),
+    max_reqs = Inf,
+    on_error = "stop"
+  )
+
+  name_type <- character()
+
+  pages |>
+    purrr::map(
+      function(resp) {
+        httr2::resp_body_json(resp)$items |>
+          purrr::map_chr("name")
+      }
+    ) |>
+    purrr::list_c(ptype = name_type)
+}
+
+# Serialization ==============================================================
+
+arrow_to_raw <- function(write_function, data, ...) {
+  if (!is.data.frame(data)) {
+    cli::cli_abort("{.arg data} must be a data frame, not {.obj_type_friendly {data}}.")
+  }
+
+  sink <- arrow::BufferOutputStream$create()
+  write_function(data, sink, ...)
+
+  sink$finish()$data() |>
+    as.raw()
+}
+
+#' Serialize a data frame to Parquet bytes
+#'
+#' @description
+#' Writes a data frame to an in-memory Parquet file and returns its bytes.
+#'
+#' @param data A data frame.
+#' @param ... Additional arguments passed to [arrow::write_parquet()].
+#'
+#' @return A raw vector that holds a complete Parquet file.
+#'
+#' @examples
+#' bytes <- parquet_raw(data.frame(x = 1:3))
+#' arrow::read_parquet(bytes)
+#'
+#' @export
+parquet_raw <- function(data, ...) {
+  arrow_to_raw(arrow::write_parquet, data, ...)
+}
+
+# Parquet ====================================================================
+
+#' Read a Parquet file from Google Cloud Storage
+#'
+#' @description
+#' Reads one Parquet object from GCS into a data frame.
+#'
+#' @inherit gcs_read_csv details
+#' @inheritParams gcs_download_raw
+#' @param object Character string. The name of the Parquet object.
+#' @param ... Additional arguments passed to [arrow::read_parquet()], such as
+#'   `col_select` or `as_data_frame`.
+#'
+#' @return A tibble, or an Arrow Table when `as_data_frame = FALSE`.
+#'
+#' @examples
+#' \dontrun{
+#' profile <- gcs_read_parquet("my-project-data", "processed/profile.parquet")
+#'
+#' # Read two columns. When arrow streams the object, it reads only the bytes
+#' # of those columns from GCS.
+#' admissions <- gcs_read_parquet(
+#'   "my-project-data",
+#'   "processed/profile.parquet",
+#'   col_select = c(doc_num, admit_date)
+#' )
+#'
+#' # Keep an Arrow Table instead of converting it to a tibble
+#' profile_table <- gcs_read_parquet(
+#'   "my-project-data",
+#'   "processed/profile.parquet",
+#'   as_data_frame = FALSE
+#' )
+#' }
+#'
+#' @export
+gcs_read_parquet <- function(bucket, object, token = gcs_token(), ...) {
+  gcs_read_source(bucket, object, token) |>
+    arrow::read_parquet(...)
+}
+
+#' Write a data frame to Google Cloud Storage as Parquet
+#'
+#' @description
+#' Serializes a data frame to Parquet in memory and uploads it to one GCS
+#' object. No temporary file is written.
+#'
+#' @inherit gcs_upload_raw details
+#' @inheritParams gcs_upload_raw
+#' @param data A data frame to write.
+#' @param meta Logical. If `TRUE`, return the object metadata. If `FALSE`,
+#'   return the GCS path invisibly.
+#' @param ... Additional arguments passed to [arrow::write_parquet()].
+#'
+#' @return If `meta = TRUE`, the list that [gcs_upload_raw()] returns. If
+#'   `meta = FALSE`, the GCS path (invisibly).
+#'
+#' @examples
+#' \dontrun{
+#' gcs_write_parquet(mtcars, "my-project-data", "output/mtcars.parquet")
+#' }
+#'
+#' @export
+gcs_write_parquet <- function(
+  data,
+  bucket,
+  object,
+  meta = FALSE,
+  overwrite = TRUE,
+  token = gcs_token(),
+  ...
+) {
+  metadata_list <- parquet_raw(data, ...) |>
+    gcs_upload_raw(
+      bucket = bucket,
+      object = object,
+      content_type = "application/vnd.apache.parquet",
+      overwrite = overwrite,
+      token = token
+    )
+
+  if (meta) {
+    return(metadata_list)
+  }
+
+  invisible(metadata_list$path)
+}
+
+# CSV ========================================================================
+
 #' Read a CSV file from Google Cloud Storage
 #'
 #' @description
 #' Reads a CSV file from Google Cloud Storage into a data frame using the
-#' arrow package for efficient reading. Optionally cleans column names using
-#' janitor::clean_names().
+#' arrow package for efficient reading.
 #'
 #' @details
-#' This function uses arrow's CSV reader which is optimized for performance
-#' and can handle large files efficiently. The GCS path is constructed using
-#' glue for safe string interpolation.
+#' When arrow was built with GCS support ([arrow::arrow_with_gcs()]), arrow
+#' streams the object from GCS through its GCS filesystem, authenticated with
+#' `token`. The object is not copied into memory or written to disk, and
+#' arrow retries failed requests for up to 15 seconds. Without GCS support,
+#' the object is downloaded into memory with [gcs_download_raw()] first (and
+#' ojoutils warns on load), which needs memory equal to the object size.
 #'
-#' By default, column names are cleaned using janitor::clean_names() to convert
-#' them to snake_case and remove special characters. Set `clean_names = FALSE`
-#' to preserve original column names.
+#' @section Column names:
+#' By default, `gcs_read_csv()` converts column names to snake_case with
+#' [janitor::clean_names()] and warns that this cleaning is deprecated.
+#' ojoutils 0.5.0 moves the cleaning out of `gcs_read_csv()`. To keep clean
+#' names, pipe the result into [janitor::clean_names()]. To get the 0.5.0
+#' behavior now, pass `clean_names = FALSE`, which keeps the names that the
+#' file stores and does not warn.
 #'
+#' @inheritParams gcs_download_raw
 #' @param bucket Character string. The name of the GCS bucket containing the file.
 #' @param object Character string. The path to the CSV file within the bucket.
 #' @param clean_names Logical. If `TRUE` (default), column names are cleaned
-#'   using [janitor::clean_names()]. If `FALSE`, original column names are preserved.
+#'   with [janitor::clean_names()], with a deprecation warning. If `FALSE`,
+#'   the names that the file stores are kept. See the Column names section.
+#' @param ... Additional arguments passed to [arrow::read_csv_arrow()], such
+#'   as `col_select` or `as_data_frame`.
 #'
-#' @return A data frame (tibble) containing the CSV data.
+#' @return A tibble, or an Arrow Table when `as_data_frame = FALSE`.
 #'
 #' @examples
 #' \dontrun{
-#' # Read a CSV and clean column names
-#' data <- gcs_read_csv("my-project-data", "raw/customers.csv")
-#'
-#' # Read a CSV preserving original column names
+#' # Keep the names that the file stores, as ojoutils 0.5.0 will
 #' data <- gcs_read_csv("my-project-data", "raw/customers.csv", clean_names = FALSE)
 #'
-#' # Use with gcs_auth_bucket for authenticated reading
-#' gcs_auth_bucket("my-project-data")
-#' data <- gcs_read_csv("my-project-data", "processed/sales_2024.csv")
+#' # Convert the column names to snake_case
+#' data <- gcs_read_csv(
+#'   "my-project-data",
+#'   "raw/customers.csv",
+#'   clean_names = FALSE
+#' ) |>
+#'   janitor::clean_names()
+#'
+#' # Keep two columns. arrow still reads the whole CSV object.
+#' data <- gcs_read_csv(
+#'   "my-project-data",
+#'   "raw/customers.csv",
+#'   clean_names = FALSE,
+#'   col_select = c(customer_id, signup_date)
+#' )
+#'
+#' # Keep an Arrow Table instead of converting it to a tibble
+#' customer_table <- gcs_read_csv(
+#'   "my-project-data",
+#'   "raw/customers.csv",
+#'   clean_names = FALSE,
+#'   as_data_frame = FALSE
+#' )
 #' }
 #'
-#' @seealso [arrow::read_csv_arrow()] for reading options,
-#'   [janitor::clean_names()] for name cleaning details
+#' @seealso [arrow::read_csv_arrow()] for reading options
 #'
 #' @importFrom arrow read_csv_arrow
-#' @importFrom glue glue
 #' @importFrom janitor clean_names
 #' @export
-gcs_read_csv <- function(bucket, object, clean_names = TRUE) {
-  path <- glue::glue("gs://{bucket}/{object}")
-  data <- arrow::read_csv_arrow(path)
-  if (clean_names) data <- janitor::clean_names(data)
-  data
+gcs_read_csv <- function(
+  bucket,
+  object,
+  clean_names = TRUE,
+  token = gcs_token(),
+  ...
+) {
+  if (!rlang::is_bool(clean_names)) {
+    cli::cli_abort("{.arg clean_names} must be `TRUE` or `FALSE`.")
+  }
+
+  csv_data <- gcs_read_source(bucket, object, token) |>
+    arrow::read_csv_arrow(...)
+
+  if (!clean_names) {
+    return(csv_data)
+  }
+
+  # ojoutils 0.5.0 removes this cleaning and deprecates `clean_names` itself,
+  # and a later release removes the argument. Until 0.5.0, passing
+  # `clean_names = FALSE` does not warn.
+  lifecycle::deprecate_warn(
+    when = "0.4.0",
+    what = I("Cleaning column names in `gcs_read_csv()`"),
+    details = c(
+      "i" = "ojoutils 0.5.0 moves the cleaning out of `gcs_read_csv()`.",
+      "i" = "To keep clean names, pipe the result into `janitor::clean_names()`.",
+      "i" = "To get the 0.5.0 behavior now, pass `clean_names = FALSE`."
+    )
+  )
+
+  janitor::clean_names(csv_data)
 }
 
 #' Write a CSV file to Google Cloud Storage
@@ -98,18 +836,18 @@ gcs_read_csv <- function(bucket, object, clean_names = TRUE) {
 #' package. Optionally returns metadata about the uploaded object.
 #'
 #' @details
-#' This function uses arrow's CSV writer for efficient writing of data frames
-#' to GCS. The file is written directly to the specified GCS path without
-#' requiring temporary local storage.
+#' The data frame is serialized with [arrow::write_csv_arrow()] in memory and
+#' uploaded with [gcs_upload_raw()]. No temporary file is written.
 #'
-#' When `meta = TRUE`, the function retrieves and returns metadata about the
-#' uploaded object including:
+#' When `meta = TRUE`, the function returns the metadata from the upload
+#' response, including:
 #' - The GCS path
 #' - MD5 hash for integrity verification
 #' - Generation number for versioning
 #' - File size
 #' - Last updated timestamp
 #'
+#' @inheritParams gcs_upload_raw
 #' @param data A data frame to write to GCS.
 #' @param bucket Character string. The name of the GCS bucket to write to.
 #' @param object Character string. The destination path for the CSV file within
@@ -134,75 +872,106 @@ gcs_read_csv <- function(bucket, object, clean_names = TRUE) {
 #' # Write and get metadata back
 #' meta <- gcs_write_csv(mtcars, "my-project-data", "output/mtcars.csv", meta = TRUE)
 #' print(meta$md5_hash)
-#'
-#' # Use with authentication
-#' gcs_auth_bucket("my-project-data")
-#' gcs_write_csv(my_data, "my-project-data", "processed/results.csv")
 #' }
 #'
-#' @seealso [arrow::write_csv_arrow()] for write options,
-#'   [googleCloudStorageR::gcs_get_object()] for metadata retrieval
+#' @seealso [arrow::write_csv_arrow()] for write options
 #'
 #' @importFrom arrow write_csv_arrow
-#' @importFrom googleCloudStorageR gcs_get_object
 #' @export
-gcs_write_csv <- function(data, bucket, object, meta = FALSE) {
-  path <- paste0("gs://", bucket, "/", object)
-  arrow::write_csv_arrow(data, path)
+gcs_write_csv <- function(
+  data,
+  bucket,
+  object,
+  meta = FALSE,
+  overwrite = TRUE,
+  token = gcs_token()
+) {
+  metadata_list <- arrow_to_raw(arrow::write_csv_arrow, data) |>
+    gcs_upload_raw(
+      bucket = bucket,
+      object = object,
+      content_type = "text/csv",
+      overwrite = overwrite,
+      token = token
+    )
 
   if (meta) {
-    metadata <- googleCloudStorageR::gcs_get_object(object, bucket = bucket, meta = TRUE)
-    list(
-      path = path,
-      md5_hash = metadata$md5Hash,
-      generation = metadata$generation,
-      size = metadata$size,
-      updated = metadata$updated
-    )
-  } else {
-    invisible(path)
+    return(metadata_list)
   }
+
+  invisible(metadata_list$path)
 }
 
-#' List objects in a Google Cloud Storage bucket
+# Excel ======================================================================
+
+#' Read an Excel workbook from Google Cloud Storage
 #'
 #' @description
-#' Lists all object names in a GCS bucket, optionally filtered by a prefix.
-#' Returns a character vector of object names.
+#' Reads one worksheet of an Excel workbook in GCS into a data frame. The
+#' workbook is downloaded into memory and read from there, so no file is
+#' written to disk.
 #'
 #' @details
-#' This function wraps `googleCloudStorageR::gcs_list_objects()` and extracts
-#' just the object names as a character vector using dplyr::pull().
+#' The object is downloaded with [gcs_download_raw()], so the read needs memory
+#' equal to the object size. Retry and error behavior match
+#' [gcs_download_raw()]. The bytes are read with [fastexcel::read_excel()],
+#' which needs the fastexcel package.
 #'
-#' The prefix parameter can be used to filter results to objects within a
-#' specific "folder" or matching a specific pattern. Note that GCS uses a
-#' flat namespace, so prefixes simulate directory structures.
+#' Column names are kept as the worksheet stores them. To convert them to
+#' snake_case, pipe the result to `janitor::clean_names()`.
 #'
-#' @param bucket Character string. The name of the GCS bucket to list objects from.
-#' @param prefix Character string (optional). A prefix to filter objects. Only
-#'   objects whose names begin with this prefix will be returned.
+#' @inheritParams gcs_download_raw
+#' @param bucket Character string. The name of the GCS bucket that holds the
+#'   workbook.
+#' @param object Character string. The name of the Excel object.
+#' @param ... Additional arguments passed to [fastexcel::read_excel()], such as
+#'   `sheet`. `file` and `as` are set by `gcs_read_excel()`.
 #'
-#' @return A character vector of object names in the bucket.
+#' @return A tibble.
 #'
 #' @examples
 #' \dontrun{
-#' # List all objects in a bucket
-#' all_objects <- gcs_list_objects("my-project-data")
+#' profile <- gcs_read_excel("my-project-data", "landing/profile.xlsx")
 #'
-#' # List objects in a specific "folder"
-#' csv_files <- gcs_list_objects("my-project-data", prefix = "raw/")
-#'
-#' # List objects with a specific prefix
-#' sales_files <- gcs_list_objects("my-project-data", prefix = "sales_2024")
+#' # Read the worksheet named "Admissions"
+#' admissions <- gcs_read_excel(
+#'   "my-project-data",
+#'   "landing/profile.xlsx",
+#'   sheet = "Admissions"
+#' )
 #' }
 #'
-#' @seealso [googleCloudStorageR::gcs_list_objects()] for full object details
-#'
-#' @importFrom googleCloudStorageR gcs_list_objects
-#' @importFrom dplyr pull
 #' @export
-gcs_list_objects <- function(bucket, prefix = NULL) {
-  googleCloudStorageR::gcs_list_objects(bucket = bucket, prefix = prefix) |> dplyr::pull("name")
+gcs_read_excel <- function(
+  bucket,
+  object,
+  token = gcs_token(),
+  ...
+) {
+  rlang::check_installed("fastexcel", reason = "to read Excel workbooks.")
+
+  gcs_download_raw(bucket, object, token = token) |>
+    fastexcel::read_excel(..., as = "tibble")
+}
+
+# Targets ====================================================================
+
+tar_gcs_write <- function(name_string, data_expr, writer, bucket, object, ...) {
+  cmd <- rlang::expr(
+    (!!writer)(
+      !!data_expr,
+      bucket = !!bucket,
+      object = !!object,
+      meta = TRUE
+    )
+  )
+
+  targets::tar_target_raw(
+    name = name_string,
+    command = cmd,
+    format = "qs",
+    ...
+  )
 }
 
 #' Create a targets pipeline target for writing CSVs to GCS
@@ -213,10 +982,9 @@ gcs_list_objects <- function(bucket, prefix = NULL) {
 #' specifically designed for GCS CSV outputs.
 #'
 #' @details
-#' This function creates a targets target that:
-#' 1. Authenticates with GCS using `gcs_auth_bucket()`
-#' 2. Writes the data to GCS using `gcs_write_csv()` with metadata enabled
-#' 3. Returns the metadata as the target value
+#' The target command calls `ojoutils::gcs_write_csv()` with `meta = TRUE` and
+#' returns the metadata list as the target value. The command names the
+#' package explicitly, so the pipeline does not need to attach ojoutils.
 #'
 #' The target is created with format = "qs" for efficient serialization of
 #' the metadata list.
@@ -238,29 +1006,15 @@ gcs_list_objects <- function(bucket, prefix = NULL) {
 #' \dontrun{
 #' # In your _targets.R file:
 #' library(targets)
-#' library(ojoutils)
 #'
-#' tar_plan(
-#'   # Process some data
-#'   tar_target(raw_data, read_csv("input.csv")),
+#' list(
 #'   tar_target(clean_data, clean_my_data(raw_data)),
-#'
-#'   # Write to GCS as a target
-#'   tar_gcs_csv(
+#'   ojoutils::tar_gcs_csv(
 #'     gcs_output,
 #'     clean_data,
 #'     bucket = "my-project-data",
 #'     object = "processed/clean_data.csv"
 #'   )
-#' )
-#'
-#' # With additional tar_target options
-#' tar_gcs_csv(
-#'   gcs_output,
-#'   processed_data,
-#'   bucket = "my-project-data",
-#'   object = "output/results.csv",
-#'   priority = 1
 #' )
 #' }
 #'
@@ -271,22 +1025,51 @@ gcs_list_objects <- function(bucket, prefix = NULL) {
 #' @importFrom targets tar_target_raw
 #' @export
 tar_gcs_csv <- function(name, data, bucket, object, ...) {
-  name <- rlang::ensym(name)
-  name_string <- rlang::as_name(name)
+  tar_gcs_write(
+    name_string = rlang::ensym(name) |>
+      rlang::as_name(),
+    data_expr = rlang::enexpr(data),
+    writer = quote(ojoutils::gcs_write_csv),
+    bucket = bucket,
+    object = object,
+    ...
+  )
+}
 
-  # Capture the data expression
-  data_expr <- rlang::enexpr(data)
-
-  # Build the command expression using rlang
-  cmd <- rlang::expr({
-    gcs_auth_bucket(!!bucket)
-    gcs_write_csv(!!data_expr, !!bucket, !!object, meta = TRUE)
-  })
-
-  tar_target_raw(
-    name = name_string,
-    command = cmd,
-    format = "qs",
+#' Create a targets pipeline target for writing Parquet files to GCS
+#'
+#' @description
+#' Creates a target that writes a data frame to Google Cloud Storage as a
+#' Parquet file and stores the object metadata as the target value.
+#'
+#' @inherit tar_gcs_csv details
+#' @inheritParams tar_gcs_csv
+#' @param object Character string. The destination path for the Parquet file
+#'   within the bucket.
+#'
+#' @return A targets target object suitable for use in a `_targets.R` file.
+#'
+#' @examples
+#' \dontrun{
+#' ojoutils::tar_gcs_parquet(
+#'   profile_loaded,
+#'   profile_processed,
+#'   bucket = "my-project-data",
+#'   object = "processed/profile.parquet"
+#' )
+#' }
+#'
+#' @seealso [gcs_write_parquet()] for the underlying write operation
+#'
+#' @export
+tar_gcs_parquet <- function(name, data, bucket, object, ...) {
+  tar_gcs_write(
+    name_string = rlang::ensym(name) |>
+      rlang::as_name(),
+    data_expr = rlang::enexpr(data),
+    writer = quote(ojoutils::gcs_write_parquet),
+    bucket = bucket,
+    object = object,
     ...
   )
 }

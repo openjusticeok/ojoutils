@@ -13,6 +13,7 @@ Imports:
     arrow,
     cli,
     dbplyr,
+    digest (>= 0.6.33),
     dplyr,
     fs,
     gargle,
@@ -20,9 +21,13 @@ Imports:
     gh,
     glue,
     googleCloudStorageR,
+    httr2 (>= 1.0.4),
     janitor,
+    lifecycle,
     lubridate,
     nanoarrow,
+    openssl,
+    purrr (>= 1.0.0),
     processx,
     quarto,
     readr,
@@ -34,12 +39,15 @@ Imports:
     usethis,
     withr
 Suggests:
+    fastexcel,
     knitr,
     rmarkdown,
     testthat (>= 3.0.0),
     tibble,
     knitr,
     rmarkdown
+Remotes:
+    anthonyokc/fastexcel
 Config/testthat/edition: 3
 VignetteBuilder: knitr
 URL: https://openjusticeok.github.io/ojoutils/

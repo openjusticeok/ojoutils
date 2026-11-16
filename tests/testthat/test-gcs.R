@@ -1,0 +1,693 @@
+upload_response <- function(req, object = "dir/file.parquet") {
+  body_size <- length(req$body$data) |>
+    as.character()
+
+  httr2::response_json(
+    status_code = 200,
+    body = list(
+      name = object,
+      md5Hash = "abc==",
+      generation = "1700000000000000",
+      size = body_size,
+      updated = "2026-11-15T00:00:00.000Z"
+    )
+  )
+}
+
+# Returns a mock that records each request in `recorder$requests`.
+recording_mock <- function(recorder, respond) {
+  recorder$requests <- list()
+
+  function(req) {
+    recorder$requests <- c(
+      recorder$requests,
+      list(
+        req
+      )
+    )
+    respond(req)
+  }
+}
+
+raw_response <- function(text) {
+  body <- charToRaw(text)
+  httr2::response(status_code = 200, body = body)
+}
+
+# httr2::with_mocked_responses() answers before httr2's retry loop runs, so
+# retry tests replace curl::curl_fetch_memory(), which the loop calls for each
+# attempt. Each entry of `outcomes` is a status code to answer with, or
+# "drop" for a connection that fails before any response. Requests to URLs
+# that match `metadata_pattern` answer with `metadata_status` and do not use
+# up an outcome. Every request URL is recorded in `recorder$urls`.
+local_curl_outcomes <- function(
+  recorder,
+  outcomes,
+  metadata_pattern = "^$",
+  metadata_status = 404,
+  env = parent.frame()
+) {
+  recorder$urls <- character()
+  recorder$outcome_count <- 0
+
+  local_mocked_bindings(
+    sys_sleep = function(seconds, task, ...) invisible(),
+    .package = "httr2",
+    .env = env
+  )
+  local_mocked_bindings(
+    curl_fetch_memory = function(url, handle) {
+      recorder$urls <- c(
+        recorder$urls,
+        url
+      )
+
+      if (grepl(metadata_pattern, url)) {
+        metadata_resp <- fake_curl_response(url, metadata_status)
+        return(metadata_resp)
+      }
+
+      recorder$outcome_count <- recorder$outcome_count + 1
+      outcome <- outcomes[[recorder$outcome_count]]
+
+      if (identical(outcome, "drop")) {
+        stop("Recv failure: Connection reset by peer")
+      }
+
+      fake_curl_response(url, outcome)
+    },
+    .package = "curl",
+    .env = env
+  )
+}
+
+# The list that curl::curl_fetch_memory() returns, with a JSON object resource.
+fake_curl_response <- function(url, status) {
+  headers_text <- paste0(
+    "HTTP/1.1 ",
+    status,
+    "\r\nContent-Type: application/json\r\n\r\n"
+  )
+  body_text <- '{"md5Hash": "abc==", "generation": "1700000000000000", "size": "1"}'
+
+  list(
+    url = url,
+    status_code = status,
+    type = "application/json",
+    headers = charToRaw(headers_text),
+    modified = NA,
+    times = c(
+      total = 0
+    ),
+    content = charToRaw(body_text),
+    method = "POST"
+  )
+}
+
+test_that("gcs_upload_raw sends a media upload with bearer auth and returns metadata", {
+  recorder <- new.env()
+  body <- charToRaw("hello")
+  mock <- recording_mock(
+    recorder,
+    function(req) upload_response(req, "dir/a b.txt")
+  )
+
+  metadata_list <- httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(
+      body,
+      bucket = "my-bucket",
+      object = "dir/a b.txt",
+      content_type = "text/plain",
+      token = "test-token"
+    )
+  )
+
+  request <- recorder$requests[[1]]
+  request_headers <- httr2::req_get_headers(request, redacted = "reveal")
+
+  expect_match(request$url, "^https://storage.googleapis.com/upload/storage/v1/b/my-bucket/o\\?")
+  expect_match(request$url, "uploadType=media")
+  expect_match(request$url, "name=dir%2Fa%20b.txt")
+  expect_no_match(request$url, "ifGenerationMatch")
+  expect_equal(request_headers$Authorization, "Bearer test-token")
+  # The MD5 hash of "hello", computed outside R.
+  expect_equal(request_headers$`X-Goog-Hash`, "md5=XUFAKrxLKna5cZ2REBfFkg==")
+  expect_equal(request$body$data, body)
+  expect_equal(request$body$content_type, "text/plain")
+  expect_equal(metadata_list$path, "gs://my-bucket/dir/a b.txt")
+  expect_equal(metadata_list$size, "5")
+  expect_equal(metadata_list$generation, "1700000000000000")
+})
+
+test_that("gcs_upload_raw with overwrite = FALSE requires the object to be absent", {
+  recorder <- new.env()
+  body <- charToRaw("x")
+  mock <- recording_mock(recorder, upload_response)
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(body, "b", "o", overwrite = FALSE, token = "t")
+  )
+
+  expect_match(recorder$requests[[1]]$url, "ifGenerationMatch=0")
+})
+
+test_that("gcs requests report the GCS error message and do not retry 403", {
+  recorder <- new.env()
+  mock <- recording_mock(
+    recorder,
+    function(req) {
+      httr2::response_json(
+        status_code = 403,
+        body = list(
+          error = list(
+            message = "caller lacks storage.objects.get"
+          )
+        )
+      )
+    }
+  )
+
+  expect_error(
+    httr2::with_mocked_responses(
+      mock,
+      gcs_download_raw("b", "o", token = "t")
+    ),
+    "caller lacks storage.objects.get"
+  )
+  expect_length(recorder$requests, 1)
+})
+
+test_that("gcs requests retry only transient statuses", {
+  # Mocked responses bypass httr2's retry loop, so test the retry policy.
+  request <- gcs_request("https://example.com", token = "t")
+  is_transient <- request$policies$retry_is_transient
+  status_503 <- httr2::response(status_code = 503)
+  status_429 <- httr2::response(status_code = 429)
+  status_403 <- httr2::response(status_code = 403)
+  status_404 <- httr2::response(status_code = 404)
+
+  expect_equal(request$policies$retry_max_tries, 5)
+  is_transient(status_503) |>
+    expect_true()
+  is_transient(status_429) |>
+    expect_true()
+  is_transient(status_403) |>
+    expect_false()
+  is_transient(status_404) |>
+    expect_false()
+  httr2::response(status_code = 501) |>
+    is_transient() |>
+    expect_false()
+  expect_true(request$policies$retry_on_failure)
+})
+
+test_that("a media upload retries a transient status and a dropped connection", {
+  recorder <- new.env()
+  body <- charToRaw("x")
+  transient_outcome_list <- list(
+    503,
+    200
+  )
+  local_curl_outcomes(recorder, transient_outcome_list)
+
+  metadata_list <- gcs_upload_raw(body, "b", "o", token = "t")
+
+  expect_length(recorder$urls, 2)
+  expect_equal(metadata_list$generation, "1700000000000000")
+
+  dropped_outcome_list <- list(
+    "drop",
+    200
+  )
+  local_curl_outcomes(recorder, dropped_outcome_list)
+
+  metadata_list <- gcs_upload_raw(body, "b", "o", token = "t")
+
+  expect_length(recorder$urls, 2)
+  expect_equal(metadata_list$generation, "1700000000000000")
+})
+
+test_that("an upload that GCS rejects for its MD5 hash stops without a retry", {
+  recorder <- new.env()
+  body <- charToRaw("hello")
+  rejecting_mock <- function(error_message) {
+    recording_mock(
+      recorder,
+      function(req) {
+        httr2::response_json(
+          status_code = 400,
+          body = list(
+            error = list(
+              message = error_message
+            )
+          )
+        )
+      }
+    )
+  }
+  md5_message <- paste(
+    "Provided MD5 hash \"XUFAKrxLKna5cZ2REBfFkg==\" doesn't match",
+    "calculated MD5 hash \"1B2M2Y8AsgTpgAmY7PhCfg==\"."
+  )
+
+  httr2::with_mocked_responses(
+    rejecting_mock(md5_message),
+    gcs_upload_raw(body, "b", "o", token = "t")
+  ) |>
+    expect_error("do not match their MD5 hash")
+  expect_length(recorder$requests, 1)
+  other_error <- httr2::with_mocked_responses(
+    rejecting_mock("Invalid argument."),
+    gcs_upload_raw(body, "b", "o", token = "t")
+  ) |>
+    rlang::catch_cnd(classes = "error")
+
+  # The error that GCS returned, not an ojoutils error wrapped around it.
+  expect_s3_class(other_error, "httr2_http_400")
+  conditionMessage(other_error) |>
+    expect_no_match("MD5")
+})
+
+# A download response for `body_text` with `hash_headers`, a character vector
+# of `x-goog-hash` and related header lines.
+hashed_download <- function(body_text, hash_headers) {
+  body <- charToRaw(body_text)
+
+  httr2::with_mocked_responses(
+    function(req) {
+      httr2::response(
+        status_code = 200,
+        headers = hash_headers,
+        body = body
+      )
+    },
+    gcs_download_raw("b", "o", token = "t")
+  )
+}
+
+test_that("gcs_download_raw checks the MD5 hash that GCS sends", {
+  # Hashes of "123456789", computed outside R.
+  matching_headers <- c(
+    "x-goog-hash: crc32c=4waSgw==,md5=JfnnlDI7RTiF9RgfG2JNCw=="
+  )
+  wrong_md5_headers <- c(
+    "x-goog-hash: crc32c=4waSgw==",
+    "x-goog-hash: md5=XUFAKrxLKna5cZ2REBfFkg=="
+  )
+  expected_bytes <- charToRaw("123456789")
+
+  hashed_download("123456789", matching_headers) |>
+    expect_identical(expected_bytes)
+  hashed_download("123456789", wrong_md5_headers) |>
+    expect_error("do not match the MD5 hash")
+})
+
+test_that("gcs_download_raw checks the CRC32C checksum when GCS sends no MD5 hash", {
+  # The CRC32C check value of "123456789" is e3069283, 4waSgw== in base64.
+  composite_headers <- c(
+    "x-goog-hash: crc32c=4waSgw=="
+  )
+  expected_bytes <- charToRaw("123456789")
+
+  hashed_download("123456789", composite_headers) |>
+    expect_identical(expected_bytes)
+  hashed_download("123456780", composite_headers) |>
+    expect_error("do not match the CRC32C checksum")
+})
+
+test_that("gcs_download_raw skips the check for an object stored with gzip encoding", {
+  gzip_headers <- c(
+    "x-goog-stored-content-encoding: gzip",
+    "x-goog-hash: md5=XUFAKrxLKna5cZ2REBfFkg=="
+  )
+  expected_bytes <- charToRaw("123456789")
+
+  hashed_download("123456789", gzip_headers) |>
+    expect_identical(expected_bytes)
+})
+
+test_that("gcs_download_raw returns an empty raw vector for a zero-byte object", {
+  bytes <- httr2::with_mocked_responses(
+    function(req) httr2::response(status_code = 200),
+    gcs_download_raw("b", "empty.txt", token = "t")
+  )
+
+  empty_bytes <- raw()
+
+  expect_identical(bytes, empty_bytes)
+})
+
+test_that("gcs_download_raw escapes the object name in the path", {
+  recorder <- new.env()
+  mock <- recording_mock(
+    recorder,
+    function(req) raw_response("x")
+  )
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_download_raw("b", "landing/batch 1/Profile.xlsx", token = "t")
+  )
+
+  expect_equal(
+    recorder$requests[[1]]$url,
+    "https://storage.googleapis.com/storage/v1/b/b/o/landing%2Fbatch%201%2FProfile.xlsx?alt=media"
+  )
+})
+
+test_that("gcs_list_objects follows nextPageToken across pages", {
+  recorder <- new.env()
+  first_page_list <- list(
+    items = list(
+      list(
+        name = "p/a"
+      ),
+      list(
+        name = "p/b"
+      )
+    ),
+    nextPageToken = "next-1"
+  )
+  last_page_list <- list(
+    items = list(
+      list(
+        name = "p/c"
+      )
+    )
+  )
+  mock <- recording_mock(
+    recorder,
+    function(req) {
+      page_list <- if (grepl("pageToken", req$url)) {
+        last_page_list
+      } else {
+        first_page_list
+      }
+      httr2::response_json(body = page_list)
+    }
+  )
+
+  objects <- httr2::with_mocked_responses(
+    mock,
+    gcs_list_objects("b", prefix = "p/", token = "t")
+  )
+
+  urls <- recorder$requests |>
+    purrr::map_chr("url")
+
+  expect_equal(
+    objects,
+    c(
+      "p/a",
+      "p/b",
+      "p/c"
+    )
+  )
+  expect_length(urls, 2)
+  expect_match(urls[[1]], "prefix=p%2F")
+  expect_match(urls[[2]], "pageToken=next-1")
+})
+
+test_that("gcs_list_objects returns an empty character vector when nothing matches", {
+  empty_page_list <- list(
+    kind = "storage#objects"
+  )
+  no_objects <- character()
+
+  objects <- httr2::with_mocked_responses(
+    function(req) httr2::response_json(body = empty_page_list),
+    gcs_list_objects("b", prefix = "missing/", token = "t")
+  )
+
+  expect_identical(objects, no_objects)
+})
+
+test_that("gcs_write_parquet and gcs_read_parquet round-trip a data frame", {
+  local_mocked_bindings(arrow_with_gcs = function() FALSE, .package = "arrow")
+  recorder <- new.env()
+  admit_dates <- c(
+    "2024-01-02",
+    NA
+  ) |>
+    as.Date()
+  profile_data <- tibble::tibble(
+    doc_num = c(
+      "00012345",
+      "00067890"
+    ),
+    admit_date = admit_dates,
+    n = 1:2
+  )
+  mock <- recording_mock(recorder, upload_response)
+
+  path <- httr2::with_mocked_responses(
+    mock,
+    gcs_write_parquet(profile_data, "b", "dir/file.parquet", token = "t")
+  )
+  stored <- recorder$requests[[1]]$body$data
+
+  result_data <- httr2::with_mocked_responses(
+    function(req) httr2::response(status_code = 200, body = stored),
+    gcs_read_parquet("b", "dir/file.parquet", token = "t")
+  )
+
+  expect_equal(path, "gs://b/dir/file.parquet")
+  expect_equal(result_data, profile_data, ignore_attr = TRUE)
+})
+
+test_that("gcs_write_csv and gcs_read_csv round-trip through the same transfer path", {
+  local_mocked_bindings(arrow_with_gcs = function() FALSE, .package = "arrow")
+  recorder <- new.env()
+  input_data <- tibble::tibble(`Doc Num` = 1:2)
+  mock <- recording_mock(
+    recorder,
+    function(req) upload_response(req, "dir/file.csv")
+  )
+
+  metadata_list <- httr2::with_mocked_responses(
+    mock,
+    gcs_write_csv(input_data, "b", "dir/file.csv", meta = TRUE, token = "t")
+  )
+  stored <- recorder$requests[[1]]$body$data
+
+  result_data <- httr2::with_mocked_responses(
+    function(req) httr2::response(status_code = 200, body = stored),
+    gcs_read_csv("b", "dir/file.csv", clean_names = FALSE, token = "t")
+  )
+
+  expect_equal(recorder$requests[[1]]$body$content_type, "text/csv")
+  expect_equal(metadata_list$path, "gs://b/dir/file.csv")
+  expect_named(result_data, "Doc Num")
+  expect_equal(result_data$`Doc Num`, 1:2)
+})
+
+test_that("gcs_read_csv cleans names with a deprecation warning unless clean_names = FALSE", {
+  withr::local_options(lifecycle_verbosity = "warning")
+  local_mocked_bindings(arrow_with_gcs = function() FALSE, .package = "arrow")
+  csv_text <- "Doc Num,Admit Date\n00012345,2026-01-02\n"
+  read_csv_text <- function(...) {
+    httr2::with_mocked_responses(
+      function(req) raw_response(csv_text),
+      gcs_read_csv("b", "o.csv", token = "t", ...)
+    )
+  }
+  clean_columns <- c(
+    "doc_num",
+    "admit_date"
+  )
+  stored_columns <- c(
+    "Doc Num",
+    "Admit Date"
+  )
+
+  expect_warning(
+    default_data <- read_csv_text(),
+    class = "lifecycle_warning_deprecated"
+  )
+  expect_warning(
+    true_data <- read_csv_text(clean_names = TRUE),
+    "janitor::clean_names",
+    class = "lifecycle_warning_deprecated"
+  )
+  expect_no_warning(
+    false_data <- read_csv_text(clean_names = FALSE)
+  )
+
+  expect_named(default_data, clean_columns)
+  expect_named(true_data, clean_columns)
+  expect_named(false_data, stored_columns)
+})
+
+test_that("gcs_read_csv passes ... to arrow::read_csv_arrow()", {
+  local_mocked_bindings(arrow_with_gcs = function() FALSE, .package = "arrow")
+  csv_text <- "case_id,county,filed\nCF-1,tulsa,2026-01-02\nCF-2,creek,2026-02-03\n"
+  kept_columns <- c(
+    "case_id",
+    "filed"
+  )
+  case_ids <- c(
+    "CF-1",
+    "CF-2"
+  )
+
+  result_data <- httr2::with_mocked_responses(
+    function(req) raw_response(csv_text),
+    gcs_read_csv(
+      "b",
+      "cases.csv",
+      clean_names = FALSE,
+      token = "t",
+      col_select = dplyr::all_of(kept_columns)
+    )
+  )
+
+  expect_named(result_data, kept_columns)
+  expect_equal(result_data$case_id, case_ids)
+})
+
+# A local folder that stands in for a bucket: `bucket_folder/b/dir` holds
+# `file.parquet` with columns `x` and `y`.
+local_bucket_folder <- function(env = parent.frame()) {
+  bucket_folder <- withr::local_tempdir(.local_envir = env)
+  parquet_path <- fs::path(bucket_folder, "b", "dir", "file.parquet")
+  fs::path_dir(parquet_path) |>
+    fs::dir_create()
+  data.frame(x = 1:3, y = letters[1:3]) |>
+    arrow::write_parquet(parquet_path)
+
+  bucket_folder
+}
+
+test_that("reads stream through arrow's GCS filesystem with the helpers' token", {
+  local_mocked_bindings(arrow_with_gcs = function() TRUE, .package = "arrow")
+  recorder <- new.env()
+  bucket_folder <- local_bucket_folder()
+  local_mocked_bindings(
+    gcs_arrow_filesystem = function(token) {
+      recorder$token <- token
+      arrow::SubTreeFileSystem$create(bucket_folder)
+    }
+  )
+
+  result_data <- gcs_read_parquet("b", "dir/file.parquet", token = "t")
+
+  expect_equal(recorder$token, "t")
+  expect_equal(result_data$x, 1:3)
+})
+
+test_that("gcs_read_parquet passes ... to arrow::read_parquet()", {
+  local_mocked_bindings(arrow_with_gcs = function() TRUE, .package = "arrow")
+  bucket_folder <- local_bucket_folder()
+  local_mocked_bindings(
+    gcs_arrow_filesystem = function(token) {
+      arrow::SubTreeFileSystem$create(bucket_folder)
+    }
+  )
+
+  result_data <- gcs_read_parquet(
+    "b",
+    "dir/file.parquet",
+    token = "t",
+    col_select = x,
+    as_data_frame = FALSE
+  )
+
+  expect_s3_class(result_data, "Table")
+  expect_named(result_data, "x")
+})
+
+test_that("gcs_read_excel reads the downloaded bytes and keeps the stored names", {
+  skip_if_not_installed("fastexcel")
+  recorder <- new.env()
+  workbook_path <- system.file(
+    "extdata/Pop_Density.xlsx",
+    package = "fastexcel"
+  )
+  workbook_bytes <- readBin(workbook_path, "raw", file.size(workbook_path))
+  local_mocked_bindings(
+    gcs_download_raw = function(bucket, object, token) {
+      recorder$args <- list(bucket = bucket, object = object, token = token)
+      workbook_bytes
+    }
+  )
+
+  result_data <- gcs_read_excel("b", "dir/file.xlsx", token = "t", n_max = 2)
+
+  expect_equal(
+    recorder$args,
+    list(bucket = "b", object = "dir/file.xlsx", token = "t")
+  )
+  expect_s3_class(result_data, "tbl_df")
+  expect_equal(nrow(result_data), 2)
+  expect_true("Year" %in% names(result_data))
+})
+
+test_that("gcs helpers validate their inputs before any request", {
+  prefixes <- c(
+    "a",
+    "b"
+  )
+
+  empty_bytes <- raw()
+
+  gcs_download_raw("", "o", token = "t") |>
+    expect_error("bucket")
+  gcs_download_raw("b", NA_character_, token = "t") |>
+    expect_error("object")
+  gcs_upload_raw("not raw", "b", "o", token = "t") |>
+    expect_error("raw vector")
+  gcs_upload_raw(empty_bytes, "b", "o", overwrite = NA, token = "t") |>
+    expect_error("overwrite")
+  parquet_raw(1:3) |>
+    expect_error("data frame")
+  gcs_list_objects("b", prefix = prefixes, token = "t") |>
+    expect_error("prefix")
+})
+
+test_that("gcs_access_token rejects a token without an access token", {
+  token_list <- list(
+    credentials = list(
+      access_token = "xyz"
+    )
+  )
+  empty_token_list <- list(
+    credentials = list()
+  )
+
+  gcs_access_token("abc") |>
+    expect_equal("abc")
+  gcs_access_token(token_list) |>
+    expect_equal("xyz")
+  gcs_access_token(empty_token_list) |>
+    expect_error("no access token")
+})
+
+test_that("tar_gcs_parquet builds a namespaced write command", {
+  target <- tar_gcs_parquet(
+    loaded_profile,
+    profile_data,
+    bucket = "my-project-data",
+    object = "processed/x/profile.parquet"
+  )
+
+  command <- target$command$expr[[1]] |>
+    deparse() |>
+    paste(collapse = "")
+
+  expect_equal(target$settings$name, "loaded_profile")
+  expect_equal(target$settings$format, "qs")
+  expect_match(command, "ojoutils::gcs_write_parquet\\(profile_data")
+  expect_match(command, "meta = TRUE")
+})
+
+test_that("tar_gcs_csv builds a namespaced write command", {
+  target <- tar_gcs_csv(loaded_csv, x, bucket = "b", object = "o.csv")
+
+  command <- target$command$expr[[1]] |>
+    deparse() |>
+    paste(collapse = "")
+
+  expect_match(command, "ojoutils::gcs_write_csv\\(x")
+})

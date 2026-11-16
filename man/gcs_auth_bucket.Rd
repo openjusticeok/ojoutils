@@ -16,13 +16,17 @@ The bucket name (invisibly).
 \description{
 Authenticates with Google Cloud Storage (GCS) using the gargle package for
 OAuth2 token fetching, then sets the specified bucket as the global bucket
-for subsequent GCS operations.
+for subsequent \code{googleCloudStorageR} operations.
 }
 \details{
 This function uses \code{gargle::token_fetch()} to obtain an OAuth2 token with
 cloud-platform scope, then authenticates with \code{googleCloudStorageR}. It sets
-the global bucket so that subsequent GCS operations don't need to specify
-the bucket parameter repeatedly.
+the global bucket so that subsequent \code{googleCloudStorageR} operations don't
+need to specify the bucket parameter repeatedly.
+
+The \verb{gcs_read_*()}, \verb{gcs_write_*()}, \code{gcs_list_objects()}, and transfer
+helpers in this package do not use this global state. They fetch their own
+token with \code{\link[=gcs_token]{gcs_token()}} or use the \code{token} argument.
 
 The function returns the bucket name invisibly, making it suitable for use
 in pipelines where you want to authenticate and continue processing.
