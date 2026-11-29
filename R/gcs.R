@@ -6,8 +6,9 @@
 #' for subsequent `googleCloudStorageR` operations.
 #'
 #' @details
-#' This function uses `gargle::token_fetch()` to obtain an OAuth2 token with
-#' cloud-platform scope, then authenticates with `googleCloudStorageR`. It sets
+#' This function fetches a token with cloud-platform scope through
+#' [gcs_token()], then authenticates with `googleCloudStorageR`. The token
+#' belongs to the account in the Application Default Credentials file. It sets
 #' the global bucket so that subsequent `googleCloudStorageR` operations don't
 #' need to specify the bucket parameter repeatedly.
 #'
@@ -34,12 +35,10 @@
 #'
 #' @seealso [googleCloudStorageR::gcs_auth()] for more authentication options
 #'
-#' @importFrom gargle token_fetch
 #' @importFrom googleCloudStorageR gcs_auth gcs_global_bucket
 #' @export
 gcs_auth_bucket <- function(bucket) {
-  scope <- "https://www.googleapis.com/auth/cloud-platform"
-  token <- gargle::token_fetch(scopes = scope)
+  token <- gcs_token(scopes = cloud_platform_scope)
   googleCloudStorageR::gcs_auth(token = token)
   googleCloudStorageR::gcs_global_bucket(bucket = bucket)
   invisible(bucket)
@@ -50,25 +49,43 @@ gcs_auth_bucket <- function(bucket) {
 #' Fetch a token for Google Cloud Storage requests
 #'
 #' @description
-#' Fetches an OAuth2 token with `gargle::token_fetch()` for the GCS helpers in
-#' this package.
+#' Fetches an OAuth2 token for the GCS helpers in this package from Application
+#' Default Credentials (ADC). The function checks two sources, in order:
+#'
+#' 1. The ADC file, read with [gargle::credentials_app_default()]. The file is
+#'    `GOOGLE_APPLICATION_CREDENTIALS`, or `application_default_credentials.json`
+#'    in the gcloud folder (`CLOUDSDK_CONFIG`).
+#' 2. On Google Cloud, the service account attached to the machine, read with
+#'    [gargle::credentials_gce()].
+#'
+#' The token belongs to whatever the ADC file holds. After `gcloud auth
+#' application-default login --impersonate-service-account=<sa>`, it belongs to
+#' that service account and has only its permissions. After `gcloud auth
+#' application-default login` or `gcloud auth login --update-adc`, it belongs
+#' to you and has all of your access.
 #'
 #' @details
-#' `gargle::token_fetch()` tries its credential functions in order. Application
-#' default credentials come first, so the account that
-#' `gcloud auth application-default login` selected is used when it exists. To
-#' use another account, run that command for the other account, or pass the
-#' arguments that `gargle::token_fetch()` accepts through `...`.
+#' Only a gargle that includes <https://github.com/r-lib/gargle/pull/311> reads
+#' an impersonated ADC file. The opi Nix shell installs one. With another
+#' gargle, the function stops and says so.
 #'
-#' A token expires about one hour after it is fetched. Each GCS helper fetches
-#' a new token when its `token` argument is omitted. If you pass one token to
-#' many calls, fetch a new one before it expires.
+#' When `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` names a service account but
+#' the ADC file holds your own login, R runs with all of your access, so the
+#' function warns once per session and names the command that fixes it. It also
+#' warns when the ADC file impersonates a different account; the ADC file wins.
+#' When no token can be fetched, it stops and names the same command.
 #'
-#' @param scopes Character vector of OAuth scopes. Defaults to
-#'   `"https://www.googleapis.com/auth/devstorage.read_write"`, which allows
-#'   object reads and writes and nothing else.
-#' @param ... Additional arguments passed to [gargle::token_fetch()], such as
-#'   `email`.
+#' A token expires about one hour after it is fetched. The function keeps the
+#' last token for the session and returns it again until 5 minutes before it
+#' expires, so the GCS helpers do not fetch a token for every call. It fetches
+#' a new token earlier when `scopes` change or the ADC file changes, for
+#' example after another `gcloud auth application-default login`. If you pass
+#' one token to many calls yourself, fetch a new one before it expires.
+#'
+#' @param scopes Character vector of OAuth scopes. Defaults to the
+#'   cloud-platform scope, the only storage scope that gargle accepts for a user
+#'   ADC file. With impersonation, the service account's roles limit what the
+#'   token can do.
 #'
 #' @return A token object that the `token` argument of the GCS helpers accepts.
 #'
@@ -79,20 +96,107 @@ gcs_auth_bucket <- function(bucket) {
 #' }
 #'
 #' @export
-gcs_token <- function(
-  scopes = "https://www.googleapis.com/auth/devstorage.read_write",
-  ...
-) {
-  token <- gargle::token_fetch(scopes = scopes, ...)
+gcs_token <- function(scopes = cloud_platform_scope) {
+  path <- adc_file_path()
+  adc_exists <- file.exists(path)
+  account <- adc_impersonated_account(path)
+  warn_adc_identity(account, adc_exists)
+
+  cache_key <- gcs_token_cache_key(path, adc_exists, scopes)
+  cache_entry <- gcs_token_cache$entry
+  is_reusable <- !is.null(cache_entry) &&
+    identical(cache_entry$key, cache_key) &&
+    gcs_now() < cache_entry$expires_at - gcs_token_refresh_seconds
+
+  if (is_reusable) {
+    return(cache_entry$token)
+  }
+
+  token <- if (adc_exists) {
+    gargle::credentials_app_default(scopes = scopes)
+  } else {
+    gargle::credentials_gce(scopes = scopes)
+  }
 
   if (is.null(token)) {
+    hint <- if (!is.na(account)) {
+      c(
+        "i" = "The file impersonates a service account, and this gargle cannot read it.",
+        "i" = "Use a gargle that includes {.url https://github.com/r-lib/gargle/pull/311}; the opi Nix shell installs one."
+      )
+    } else {
+      # With CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT set, the hint names the
+      # full impersonation command first, and it says that gcloud auth login
+      # --update-adc does not act as the service account.
+      adc_login_hint()
+    }
     cli::cli_abort(c(
-      "Could not fetch a Google Cloud Storage token.",
-      "i" = "Run {.code gcloud auth application-default login}, or pass {.arg email} for a cached account."
+      "Could not fetch a Google Cloud Storage token from {.file {path}}.",
+      hint
     ))
   }
 
+  gcs_token_cache$entry <- list(
+    key = cache_key,
+    token = token,
+    expires_at = gcs_now() + gcs_token_lifetime(token)
+  )
+
   token
+}
+
+# The last token that gcs_token() fetched in this session, with the key of
+# its source and scopes and the time it expires.
+gcs_token_cache <- new.env(parent = emptyenv())
+
+# gcs_token() fetches a new token this many seconds before the cached one
+# expires, so a request that starts with the cached token can finish.
+gcs_token_refresh_seconds <- 300
+
+# A new `gcloud auth application-default login` rewrites the ADC file, which
+# changes its modification time and usually its size.
+gcs_token_cache_key <- function(path, adc_exists, scopes) {
+  source_key <- if (adc_exists) {
+    paste(path, file.mtime(path), file.size(path))
+  } else {
+    "gce"
+  }
+
+  paste(c(source_key, scopes), collapse = "\n")
+}
+
+# The lifetime of a token in seconds. Google returns it as `expires_in` with
+# a user, service account, or metadata server token. A token string, or a
+# token without `expires_in`, is given one hour, the default lifetime of a
+# Google access token.
+gcs_token_lifetime <- function(token) {
+  token_lifetime <- if (rlang::is_string(token)) {
+    NULL
+  } else {
+    token$credentials$expires_in
+  }
+
+  if (is.null(token_lifetime)) {
+    3600
+  } else {
+    as.numeric(token_lifetime)
+  }
+}
+
+# The time at which `token` expires: the recorded time for the token that
+# gcs_token() cached, or one token lifetime from now for any other token.
+gcs_token_expires_at <- function(token) {
+  cache_entry <- gcs_token_cache$entry
+
+  if (!is.null(cache_entry) && identical(cache_entry$token, token)) {
+    return(cache_entry$expires_at)
+  }
+
+  gcs_now() + gcs_token_lifetime(token)
+}
+
+gcs_now <- function() {
+  Sys.time()
 }
 
 gcs_access_token <- function(token) {
@@ -1060,24 +1164,11 @@ gcs_read_source <- function(bucket, object, token) {
 
 # arrow's GCS filesystem, authenticated with the same token as the other
 # helpers instead of the credentials that arrow would look up itself. arrow
-# requires the expiry time: a gargle token records its lifetime in
-# `expires_in`, and a token string is given one hour, the lifetime of a Google
-# access token.
+# requires the time at which the token expires.
 gcs_arrow_filesystem <- function(token) {
-  token_lifetime <- if (rlang::is_string(token)) {
-    NULL
-  } else {
-    token$credentials$expires_in
-  }
-  lifetime_seconds <- if (is.null(token_lifetime)) {
-    3600
-  } else {
-    token_lifetime
-  }
-
   arrow::GcsFileSystem$create(
     access_token = gcs_access_token(token),
-    expiration = Sys.time() + lifetime_seconds
+    expiration = gcs_token_expires_at(token)
   )
 }
 

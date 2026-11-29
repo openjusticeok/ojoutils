@@ -42,7 +42,6 @@ importFrom(fs,
   path_abs,
   path_wd
 )
-importFrom(gargle,token_fetch)
 importFrom(gert,
   git_add,
   git_commit,

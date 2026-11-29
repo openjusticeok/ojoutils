@@ -4,36 +4,49 @@
 \alias{gcs_token}
 \title{Fetch a token for Google Cloud Storage requests}
 \usage{
-gcs_token(
-  scopes = "https://www.googleapis.com/auth/devstorage.read_write",
-  ...
-)
+gcs_token(scopes = cloud_platform_scope)
 }
 \arguments{
-\item{scopes}{Character vector of OAuth scopes. Defaults to
-\code{"https://www.googleapis.com/auth/devstorage.read_write"}, which allows
-object reads and writes and nothing else.}
-
-\item{...}{Additional arguments passed to \code{\link[gargle:token_fetch]{gargle::token_fetch()}}, such as
-\code{email}.}
+\item{scopes}{Character vector of OAuth scopes. Defaults to the
+cloud-platform scope, the only storage scope that gargle accepts for a user
+ADC file. With impersonation, the service account's roles limit what the
+token can do.}
 }
 \value{
 A token object that the \code{token} argument of the GCS helpers accepts.
 }
 \description{
-Fetches an OAuth2 token with \code{gargle::token_fetch()} for the GCS helpers in
-this package.
+Fetches an OAuth2 token for the GCS helpers in this package from Application
+Default Credentials (ADC). The function checks two sources, in order:
+\enumerate{
+\item The ADC file, read with \code{\link[gargle:credentials_app_default]{gargle::credentials_app_default()}}. The file is
+\code{GOOGLE_APPLICATION_CREDENTIALS}, or \code{application_default_credentials.json}
+in the gcloud folder (\code{CLOUDSDK_CONFIG}).
+\item On Google Cloud, the service account attached to the machine, read with
+\code{\link[gargle:credentials_gce]{gargle::credentials_gce()}}.
+}
+
+The token belongs to whatever the ADC file holds. After \verb{gcloud auth application-default login --impersonate-service-account=<sa>}, it belongs to
+that service account and has only its permissions. After \verb{gcloud auth application-default login} or \verb{gcloud auth login --update-adc}, it belongs
+to you and has all of your access.
 }
 \details{
-\code{gargle::token_fetch()} tries its credential functions in order. Application
-default credentials come first, so the account that
-\verb{gcloud auth application-default login} selected is used when it exists. To
-use another account, run that command for the other account, or pass the
-arguments that \code{gargle::token_fetch()} accepts through \code{...}.
+Only a gargle that includes \url{https://github.com/r-lib/gargle/pull/311} reads
+an impersonated ADC file. The opi Nix shell installs one. With another
+gargle, the function stops and says so.
 
-A token expires about one hour after it is fetched. Each GCS helper fetches
-a new token when its \code{token} argument is omitted. If you pass one token to
-many calls, fetch a new one before it expires.
+When \code{CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT} names a service account but
+the ADC file holds your own login, R runs with all of your access, so the
+function warns once per session and names the command that fixes it. It also
+warns when the ADC file impersonates a different account; the ADC file wins.
+When no token can be fetched, it stops and names the same command.
+
+A token expires about one hour after it is fetched. The function keeps the
+last token for the session and returns it again until 5 minutes before it
+expires, so the GCS helpers do not fetch a token for every call. It fetches
+a new token earlier when \code{scopes} change or the ADC file changes, for
+example after another \verb{gcloud auth application-default login}. If you pass
+one token to many calls yourself, fetch a new one before it expires.
 }
 \examples{
 \dontrun{

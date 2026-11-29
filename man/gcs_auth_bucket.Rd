@@ -19,8 +19,9 @@ OAuth2 token fetching, then sets the specified bucket as the global bucket
 for subsequent \code{googleCloudStorageR} operations.
 }
 \details{
-This function uses \code{gargle::token_fetch()} to obtain an OAuth2 token with
-cloud-platform scope, then authenticates with \code{googleCloudStorageR}. It sets
+This function fetches a token with cloud-platform scope through
+\code{\link[=gcs_token]{gcs_token()}}, then authenticates with \code{googleCloudStorageR}. The token
+belongs to the account in the Application Default Credentials file. It sets
 the global bucket so that subsequent \code{googleCloudStorageR} operations don't
 need to specify the bucket parameter repeatedly.
 
