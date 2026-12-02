@@ -12,56 +12,76 @@ export(ojo_create_project)
 export(ojo_parse_county)
 export(ojo_use_template)
 export(tar_gcs_csv)
-importFrom(arrow,as_arrow_table)
-importFrom(arrow,read_csv_arrow)
-importFrom(arrow,write_csv_arrow)
-importFrom(dplyr,all_of)
-importFrom(dplyr,coalesce)
-importFrom(dplyr,collect)
-importFrom(dplyr,compute)
-importFrom(dplyr,everything)
-importFrom(dplyr,filter)
-importFrom(dplyr,group_by)
-importFrom(dplyr,if_else)
-importFrom(dplyr,mutate)
-importFrom(dplyr,pull)
-importFrom(dplyr,select)
-importFrom(dplyr,ungroup)
-importFrom(fs,path_abs)
-importFrom(fs,path_wd)
+importFrom(arrow,
+  as_arrow_table,
+  read_csv_arrow,
+  write_csv_arrow
+)
+importFrom(dplyr,
+  all_of,
+  coalesce,
+  collect,
+  compute,
+  everything,
+  filter,
+  group_by,
+  if_else,
+  mutate,
+  pull,
+  select,
+  ungroup
+)
+importFrom(fs,
+  path_abs,
+  path_wd
+)
 importFrom(gargle,token_fetch)
-importFrom(gert,git_add)
-importFrom(gert,git_commit)
-importFrom(gert,git_push)
+importFrom(gert,
+  git_add,
+  git_commit,
+  git_push
+)
 importFrom(gh,gh)
 importFrom(glue,glue)
-importFrom(googleCloudStorageR,gcs_auth)
-importFrom(googleCloudStorageR,gcs_get_object)
-importFrom(googleCloudStorageR,gcs_global_bucket)
-importFrom(googleCloudStorageR,gcs_list_objects)
+importFrom(googleCloudStorageR,
+  gcs_auth,
+  gcs_get_object,
+  gcs_global_bucket,
+  gcs_list_objects
+)
 importFrom(janitor,clean_names)
-importFrom(lubridate,as_datetime)
-importFrom(lubridate,floor_date)
-importFrom(lubridate,period)
+importFrom(lubridate,
+  as_datetime,
+  floor_date,
+  period
+)
 importFrom(nanoarrow,as_nanoarrow_array_stream)
 importFrom(readr,write_lines)
-importFrom(renv,init)
-importFrom(renv,install)
-importFrom(rlang,":=")
-importFrom(rlang,abort)
-importFrom(rlang,as_name)
-importFrom(rlang,check_required)
-importFrom(rlang,enexpr)
-importFrom(rlang,ensym)
-importFrom(rlang,expr)
-importFrom(rlang,has_name)
-importFrom(rlang,is_interactive)
-importFrom(rlang,sym)
-importFrom(rlang,syms)
-importFrom(stringr,str_remove_all)
-importFrom(stringr,str_to_lower)
+importFrom(renv,
+  init,
+  install
+)
+importFrom(rlang,
+  ":=",
+  abort,
+  as_name,
+  check_required,
+  enexpr,
+  ensym,
+  expr,
+  has_name,
+  is_interactive,
+  sym,
+  syms
+)
+importFrom(stringr,
+  str_remove_all,
+  str_to_lower
+)
 importFrom(targets,tar_target_raw)
-importFrom(tidyr,complete)
-importFrom(tidyr,fill)
+importFrom(tidyr,
+  complete,
+  fill
+)
 importFrom(usethis,create_from_github)
 useDynLib(ojoutils, .registration = TRUE)
