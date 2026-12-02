@@ -1,3 +1,7 @@
+# ojoutils 0.3.1 (2026-12-02)
+
+- Changes reference to quarto templates to use updated `opi-` prefixed repo and template names
+
 # ojoutils 0.3.0 (2026-05-04)
 
 ## Breaking Changes
