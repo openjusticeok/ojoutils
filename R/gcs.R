@@ -364,9 +364,40 @@ stop_gcs_checksum_rejection <- function(error, bucket, object) {
 #' match it, GCS answers 400 and stores nothing, and the function stops
 #' instead of retrying.
 #'
-#' If `overwrite = FALSE`, the request sends `ifGenerationMatch=0`. GCS then
-#' refuses the upload with status 412 when the object already exists, and the
-#' function stops.
+#' Every upload sends a generation precondition (`ifGenerationMatch`), so a
+#' retried request cannot replace an object that another request stored, as
+#' Google's
+#' [request preconditions](https://cloud.google.com/storage/docs/request-preconditions)
+#' guidance recommends:
+#'
+#' - If `overwrite = FALSE`, the precondition is `0`, so GCS stores the object
+#'   only when no object of that name exists.
+#' - If `overwrite = TRUE`, the function first reads the object's metadata. The
+#'   precondition is the object's current generation, or `0` when GCS answers
+#'   404, so GCS stores the object only when no other writer changed it after
+#'   that read. If the read answers 403 because the account cannot read objects
+#'   (for example it has only `roles/storage.objectCreator`), the upload sends
+#'   no precondition, as uploads did before ojoutils 0.4.0, and the function
+#'   shows a message once per session for each bucket. A retried upload can
+#'   then save the object twice. Granting `storage.objects.get`, for example
+#'   through `roles/storage.objectViewer` or `roles/storage.objectUser`, turns
+#'   the precondition back on. Any other error from the read stops the upload.
+#'
+#' Retries send the same precondition. A media upload sends it with the
+#' request, and a resumable upload sends it when the session starts. When GCS
+#' refuses the upload with status 412, at the media request, at the session
+#' start, or at the final chunk, the function reads the stored object's
+#' metadata and compares its MD5 hash with the MD5 hash of `raw`:
+#'
+#' - If the hashes match, an earlier attempt or another writer stored the same
+#'   bytes, and the function returns the stored object's metadata.
+#' - If they differ and `overwrite = FALSE`, the function stops, because GCS
+#'   already holds different content.
+#' - If they differ and `overwrite = TRUE`, the function stops, because another
+#'   writer changed the object after the function read it. Running the upload
+#'   again replaces the object.
+#' - If the stored object is a composite object, it has no MD5 hash, so the
+#'   function stops and says that it cannot compare the bytes.
 #'
 #' Both methods hold the whole object in memory. A resumable upload limits how
 #' much is resent after a failure; it does not reduce memory use.
@@ -377,7 +408,13 @@ stop_gcs_checksum_rejection <- function(error, bucket, object) {
 #'   `"processed/profile.parquet"`.
 #' @param content_type Character string. The MIME type that GCS records for
 #'   the object.
-#' @param overwrite Logical. If `FALSE`, stop when the object already exists.
+#' @param overwrite Logical. If `TRUE` (the default), replace the object unless
+#'   another writer changes it during the upload. If `FALSE`, stop when the
+#'   object already exists with different content. Both settings send a
+#'   generation precondition, as Google's
+#'   [request preconditions](https://cloud.google.com/storage/docs/request-preconditions)
+#'   guidance recommends; see Details. With `TRUE`, an account that cannot
+#'   read objects uploads without a precondition.
 #' @param upload_type `"auto"`, `"media"`, or `"resumable"`.
 #' @param resumable_threshold Number of bytes above which `"auto"` uses a
 #'   resumable upload. Defaults to 5 MiB.
@@ -437,6 +474,8 @@ gcs_upload_raw <- function(
     }
   }
 
+  generation <- gcs_upload_generation(bucket, object, overwrite, token)
+
   resource <- tryCatch(
     {
       if (upload_type == "media") {
@@ -445,7 +484,7 @@ gcs_upload_raw <- function(
           bucket,
           object,
           content_type,
-          overwrite,
+          generation,
           max_tries,
           token
         )
@@ -455,7 +494,7 @@ gcs_upload_raw <- function(
           bucket,
           object,
           content_type,
-          overwrite,
+          generation,
           chunk_size,
           max_tries,
           token
@@ -464,10 +503,65 @@ gcs_upload_raw <- function(
     },
     httr2_http_400 = function(error) {
       stop_gcs_checksum_rejection(error, bucket, object)
+    },
+    httr2_http_412 = function(error) {
+      gcs_matching_object(raw, bucket, object, overwrite, token, error)
     }
   )
 
   gcs_object_metadata(bucket, object, resource)
+}
+
+# The `ifGenerationMatch` value that every upload sends, so that a retried
+# request cannot replace an object that another request stored. Google's
+# request preconditions guidance recommends it:
+# https://cloud.google.com/storage/docs/request-preconditions
+#
+# With `overwrite = FALSE`, `0` lets GCS store the object only when no object
+# of that name exists. With `overwrite = TRUE`, the object's current
+# generation lets GCS replace only the object that this read found; `0` when
+# GCS answers 404 because the object does not exist yet. When GCS answers 403
+# because the account cannot read objects, the function returns NULL, and
+# httr2::req_url_query() then sends no `ifGenerationMatch`. Any other error
+# stops the upload.
+gcs_upload_generation <- function(bucket, object, overwrite, token) {
+  if (!overwrite) {
+    return("0")
+  }
+
+  tryCatch(
+    {
+      resource <- gcs_object_resource(bucket, object, token)
+      resource$generation
+    },
+    httr2_http_404 = function(error) "0",
+    httr2_http_403 = function(error) {
+      inform_upload_without_precondition(bucket)
+      NULL
+    }
+  )
+}
+
+# Shown once per session for each bucket.
+inform_upload_without_precondition <- function(bucket) {
+  cli::cli_inform(
+    c(
+      "This account cannot read objects in bucket {.val {bucket}}, so uploads there send no generation precondition.",
+      "i" = "A retried upload can save the file twice.",
+      "i" = "Grant {.code storage.objects.get}, for example through {.code roles/storage.objectViewer} or {.code roles/storage.objectUser}, to protect retries."
+    ),
+    .frequency = "once",
+    .frequency_id = paste0("ojoutils_gcs_no_precondition_", bucket)
+  )
+}
+
+gcs_object_resource <- function(bucket, object, token) {
+  object_path <- gcs_object_path(bucket, object)
+  object_url <- paste0(gcs_api_url, "/", object_path)
+
+  gcs_request(object_url, token) |>
+    httr2::req_perform() |>
+    httr2::resp_body_json()
 }
 
 check_chunk_size <- function(chunk_size, call = rlang::caller_env()) {
@@ -493,27 +587,83 @@ gcs_bucket_upload_url <- function(bucket) {
   )
 }
 
-gcs_upload_media <- function(raw, bucket, object, content_type, overwrite, max_tries, token) {
+gcs_upload_media <- function(
+  raw,
+  bucket,
+  object,
+  content_type,
+  generation,
+  max_tries,
+  token
+) {
   url <- gcs_bucket_upload_url(bucket)
 
   # GCS checks the bytes against this MD5 hash before it stores them.
   upload_hash <- gcs_md5_header(raw)
-  request <- gcs_request(url, token, max_tries = max_tries) |>
+
+  gcs_request(url, token, max_tries = max_tries) |>
     httr2::req_url_query(
       uploadType = "media",
-      name = object
+      name = object,
+      ifGenerationMatch = generation
     ) |>
     httr2::req_headers(`X-Goog-Hash` = upload_hash) |>
-    httr2::req_body_raw(raw, type = content_type)
-
-  if (!overwrite) {
-    request <- request |>
-      httr2::req_url_query(ifGenerationMatch = 0)
-  }
-
-  request |>
+    httr2::req_body_raw(raw, type = content_type) |>
     httr2::req_perform() |>
     httr2::resp_body_json()
+}
+
+# GCS refuses an upload with status 412 when the object's generation no longer
+# matches the precondition. If that refusal answers a retry, an earlier
+# attempt stored the object but its response was lost. When the stored object
+# has the MD5 hash of `raw`, its resource is returned as the upload result;
+# otherwise the function stops.
+gcs_matching_object <- function(raw, bucket, object, overwrite, token, error) {
+  resource <- gcs_object_resource(bucket, object, token)
+  upload_md5 <- gcs_md5(raw)
+  replace_hint <- if (overwrite) {
+    c(
+      "i" = "Run the upload again to replace it."
+    )
+  } else {
+    c(
+      "i" = "Set {.code overwrite = TRUE} to replace it."
+    )
+  }
+
+  # A composite object has a CRC32C checksum but no MD5 hash.
+  if (is.null(resource$md5Hash)) {
+    cli::cli_abort(
+      c(
+        "GCS refused the upload of {.val {object}} in bucket {.val {bucket}}, and the stored object is a composite object without an MD5 hash.",
+        "i" = "ojoutils cannot tell whether it holds the uploaded bytes.",
+        replace_hint
+      ),
+      parent = error
+    )
+  }
+
+  if (identical(resource$md5Hash, upload_md5)) {
+    return(resource)
+  }
+
+  if (overwrite) {
+    cli::cli_abort(
+      c(
+        "Another writer changed {.val {object}} in bucket {.val {bucket}} after ojoutils read it.",
+        replace_hint
+      ),
+      parent = error
+    )
+  }
+
+  cli::cli_abort(
+    c(
+      "GCS already holds {.val {object}} in bucket {.val {bucket}} with different content.",
+      replace_hint
+    ),
+    parent = error
+  )
 }
 
 # Resumable Upload ============================================================
@@ -522,9 +672,26 @@ gcs_upload_media <- function(raw, bucket, object, content_type, overwrite, max_t
 #'
 #' @return The object resource that GCS returned for the final chunk.
 #' @noRd
-gcs_upload_resumable <- function(raw, bucket, object, content_type, overwrite, chunk_size, max_tries, token) {
+gcs_upload_resumable <- function(
+  raw,
+  bucket,
+  object,
+  content_type,
+  generation,
+  chunk_size,
+  max_tries,
+  token
+) {
   total_size <- length(raw)
-  session_url <- start_gcs_upload_session(bucket, object, content_type, total_size, overwrite, max_tries, token)
+  session_url <- start_gcs_upload_session(
+    bucket,
+    object,
+    content_type,
+    total_size,
+    generation,
+    max_tries,
+    token
+  )
   # GCS checks the whole object against the hash on the final chunk:
   # https://cloud.google.com/storage/docs/data-validation
   upload_hash <- gcs_md5_header(raw)
@@ -567,7 +734,15 @@ gcs_upload_resumable <- function(raw, bucket, object, content_type, overwrite, c
   }
 }
 
-start_gcs_upload_session <- function(bucket, object, content_type, total_size, overwrite, max_tries, token) {
+start_gcs_upload_session <- function(
+  bucket,
+  object,
+  content_type,
+  total_size,
+  generation,
+  max_tries,
+  token
+) {
   metadata_list <- list(
     name = object,
     contentType = content_type
@@ -575,20 +750,18 @@ start_gcs_upload_session <- function(bucket, object, content_type, total_size, o
 
   upload_url <- gcs_bucket_upload_url(bucket)
 
-  request <- gcs_request(upload_url, token, max_tries = max_tries) |>
-    httr2::req_url_query(uploadType = "resumable") |>
+  # Every chunk and chunk retry goes to the session that this request starts,
+  # so the upload never sends a second precondition.
+  session_url <- gcs_request(upload_url, token, max_tries = max_tries) |>
+    httr2::req_url_query(
+      uploadType = "resumable",
+      ifGenerationMatch = generation
+    ) |>
     httr2::req_headers(
       `X-Upload-Content-Type` = content_type,
       `X-Upload-Content-Length` = format(total_size, scientific = FALSE)
     ) |>
-    httr2::req_body_json(metadata_list)
-
-  if (!overwrite) {
-    request <- request |>
-      httr2::req_url_query(ifGenerationMatch = 0)
-  }
-
-  session_url <- request |>
+    httr2::req_body_json(metadata_list) |>
     httr2::req_perform() |>
     httr2::resp_header("location")
 
@@ -1227,7 +1400,9 @@ gcs_read_csv <- function(
 #'
 #' @details
 #' The data frame is serialized with [arrow::write_csv_arrow()] in memory and
-#' uploaded with [gcs_upload_raw()]. No temporary file is written.
+#' uploaded with [gcs_upload_raw()]. No temporary file is written. The upload
+#' method, its retries, and the generation precondition that `overwrite`
+#' selects work as the Details of [gcs_upload_raw()] describe.
 #'
 #' When `meta = TRUE`, the function returns the metadata from the upload
 #' response, including:

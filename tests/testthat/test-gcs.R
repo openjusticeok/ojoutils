@@ -34,6 +34,105 @@ raw_response <- function(text) {
   httr2::response(status_code = 200, body = body)
 }
 
+# The metadata read that an upload with `overwrite = TRUE` sends first.
+is_metadata_read <- function(req) {
+  startsWith(req$url, "https://storage.googleapis.com/storage/v1/b/")
+}
+
+not_found_response <- function() {
+  httr2::response_json(
+    status_code = 404,
+    body = list(
+      error = list(
+        message = "No such object"
+      )
+    )
+  )
+}
+
+# Answers the metadata read with 404, as for an object that does not exist
+# yet, and passes every other request to `respond`.
+answer_absent_object <- function(respond) {
+  function(req) {
+    if (is_metadata_read(req)) {
+      absent_resp <- not_found_response()
+      return(absent_resp)
+    }
+
+    respond(req)
+  }
+}
+
+# A GCS stand-in that refuses one upload request with status 412 and answers
+# metadata reads with a stored object whose MD5 hash is `stored_md5`, or with
+# no MD5 hash, as for a composite object, when `stored_md5` is NULL.
+# `refuse_at` is "media", "session" (the resumable session start), or
+# "final_chunk".
+refusing_gcs <- function(stored_md5, refuse_at) {
+  stored_list <- list(
+    generation = "1700000000000000",
+    size = "1"
+  )
+  stored_list$md5Hash <- stored_md5
+  session_headers_list <- list(
+    Location = "https://session.example/upload/1"
+  )
+
+  function(req) {
+    # Request URLs are never missing, so no condition below can be NA.
+    request_kind <- dplyr::case_when(
+      grepl("uploadType=media", req$url, fixed = TRUE) ~ "media",
+      grepl("uploadType=resumable", req$url, fixed = TRUE) ~ "session",
+      startsWith(req$url, "https://session.example/") ~ "final_chunk",
+      .default = "metadata"
+    )
+
+    if (request_kind == refuse_at) {
+      refused_resp <- httr2::response_json(
+        status_code = 412,
+        body = list(
+          error = list(
+            message = "At least one of the pre-conditions you specified did not hold."
+          )
+        )
+      )
+      return(refused_resp)
+    }
+
+    if (request_kind == "session") {
+      session_resp <- httr2::response(
+        status_code = 200,
+        headers = session_headers_list
+      )
+      return(session_resp)
+    }
+
+    httr2::response_json(body = stored_list)
+  }
+}
+
+# Uploads `body` to refusing_gcs(), with a media upload when `refuse_at` is
+# "media" and a resumable upload otherwise.
+upload_to_refusing_gcs <- function(body, stored_md5, refuse_at, overwrite) {
+  upload_type <- if (refuse_at == "media") {
+    "media"
+  } else {
+    "resumable"
+  }
+
+  httr2::with_mocked_responses(
+    refusing_gcs(stored_md5, refuse_at),
+    gcs_upload_raw(
+      body,
+      "b",
+      "o",
+      overwrite = overwrite,
+      upload_type = upload_type,
+      token = "t"
+    )
+  )
+}
+
 # httr2::with_mocked_responses() answers before httr2's retry loop runs, so
 # retry tests replace curl::curl_fetch_memory(), which the loop calls for each
 # attempt. Each entry of `outcomes` is a status code to answer with, or
@@ -123,13 +222,19 @@ test_that("gcs_upload_raw sends a media upload with bearer auth and returns meta
     )
   )
 
-  request <- recorder$requests[[1]]
+  metadata_request <- recorder$requests[[1]]
+  request <- recorder$requests[[2]]
   request_headers <- httr2::req_get_headers(request, redacted = "reveal")
 
+  expect_length(recorder$requests, 2)
+  expect_equal(
+    metadata_request$url,
+    "https://storage.googleapis.com/storage/v1/b/my-bucket/o/dir%2Fa%20b.txt"
+  )
   expect_match(request$url, "^https://storage.googleapis.com/upload/storage/v1/b/my-bucket/o\\?")
   expect_match(request$url, "uploadType=media")
   expect_match(request$url, "name=dir%2Fa%20b.txt")
-  expect_no_match(request$url, "ifGenerationMatch")
+  expect_match(request$url, "ifGenerationMatch=1700000000000000")
   expect_equal(request_headers$Authorization, "Bearer test-token")
   # The MD5 hash of "hello", computed outside R.
   expect_equal(request_headers$`X-Goog-Hash`, "md5=XUFAKrxLKna5cZ2REBfFkg==")
@@ -150,7 +255,159 @@ test_that("gcs_upload_raw with overwrite = FALSE requires the object to be absen
     gcs_upload_raw(body, "b", "o", overwrite = FALSE, token = "t")
   )
 
+  expect_length(recorder$requests, 1)
   expect_match(recorder$requests[[1]]$url, "ifGenerationMatch=0")
+})
+
+test_that("gcs_upload_raw with overwrite = TRUE sends 0 when the object does not exist", {
+  recorder <- new.env()
+  body <- charToRaw("x")
+  absent_mock <- answer_absent_object(upload_response)
+  mock <- recording_mock(recorder, absent_mock)
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(body, "b", "o", overwrite = TRUE, token = "t")
+  )
+
+  expect_length(recorder$requests, 2)
+  expect_match(recorder$requests[[2]]$url, "ifGenerationMatch=0")
+})
+
+test_that("gcs_upload_raw uploads without a precondition when the account cannot read objects", {
+  recorder <- new.env()
+  body <- charToRaw("x")
+  forbidden_mock <- function(req) {
+    if (is_metadata_read(req)) {
+      forbidden_resp <- httr2::response_json(
+        status_code = 403,
+        body = list(
+          error = list(
+            message = "caller lacks storage.objects.get"
+          )
+        )
+      )
+      return(forbidden_resp)
+    }
+
+    upload_response(req)
+  }
+  mock <- recording_mock(recorder, forbidden_mock)
+  upload_without_read <- function() {
+    httr2::with_mocked_responses(
+      mock,
+      gcs_upload_raw(
+        body,
+        "creator-only-bucket",
+        "o",
+        overwrite = TRUE,
+        token = "t"
+      )
+    )
+  }
+
+  expect_message(
+    metadata_list <- upload_without_read(),
+    "storage.objects.get"
+  )
+  expect_no_message(
+    upload_without_read()
+  )
+
+  upload_urls <- recorder$requests |>
+    purrr::discard(is_metadata_read) |>
+    purrr::map_chr("url")
+
+  expect_length(recorder$requests, 4)
+  expect_length(upload_urls, 2)
+  expect_match(upload_urls, "uploadType=media")
+  expect_no_match(upload_urls, "ifGenerationMatch")
+  expect_equal(metadata_list$generation, "1700000000000000")
+})
+
+test_that("gcs_upload_raw stops when the metadata read fails with a status other than 403 or 404", {
+  recorder <- new.env()
+  body <- charToRaw("x")
+  unauthorized_mock <- function(req) {
+    httr2::response_json(
+      status_code = 401,
+      body = list(
+        error = list(
+          message = "Invalid Credentials"
+        )
+      )
+    )
+  }
+  mock <- recording_mock(recorder, unauthorized_mock)
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(body, "b", "o", overwrite = TRUE, token = "t")
+  ) |>
+    expect_error("Invalid Credentials")
+  expect_length(recorder$requests, 1)
+})
+
+test_that("a refused upload returns the stored object when GCS holds the same bytes", {
+  body <- charToRaw("x")
+  body_md5 <- openssl::md5(body) |>
+    openssl::base64_encode()
+
+  media_false_list <- upload_to_refusing_gcs(
+    body,
+    body_md5,
+    "media",
+    overwrite = FALSE
+  )
+  media_true_list <- upload_to_refusing_gcs(
+    body,
+    body_md5,
+    "media",
+    overwrite = TRUE
+  )
+  session_list <- upload_to_refusing_gcs(
+    body,
+    body_md5,
+    "session",
+    overwrite = FALSE
+  )
+  final_chunk_list <- upload_to_refusing_gcs(
+    body,
+    body_md5,
+    "final_chunk",
+    overwrite = TRUE
+  )
+
+  expect_equal(media_false_list$md5_hash, body_md5)
+  expect_equal(media_true_list$md5_hash, body_md5)
+  expect_equal(session_list$md5_hash, body_md5)
+  expect_equal(final_chunk_list$md5_hash, body_md5)
+})
+
+test_that("a refused upload with different bytes stops with a message for each overwrite setting", {
+  body <- charToRaw("x")
+
+  upload_to_refusing_gcs(body, "other==", "media", overwrite = FALSE) |>
+    expect_error("with different content")
+  upload_to_refusing_gcs(body, "other==", "media", overwrite = FALSE) |>
+    expect_error("overwrite = TRUE")
+  upload_to_refusing_gcs(body, "other==", "media", overwrite = TRUE) |>
+    expect_error("Another writer changed")
+  upload_to_refusing_gcs(body, "other==", "media", overwrite = TRUE) |>
+    expect_error("Run the upload again")
+  upload_to_refusing_gcs(body, "other==", "session", overwrite = FALSE) |>
+    expect_error("with different content")
+  upload_to_refusing_gcs(body, "other==", "final_chunk", overwrite = TRUE) |>
+    expect_error("Another writer changed")
+})
+
+test_that("a refused upload of a composite object says that it cannot compare the bytes", {
+  body <- charToRaw("x")
+
+  upload_to_refusing_gcs(body, NULL, "media", overwrite = FALSE) |>
+    expect_error("composite object without an MD5 hash")
+  upload_to_refusing_gcs(body, NULL, "final_chunk", overwrite = TRUE) |>
+    expect_error("composite object without an MD5 hash")
 })
 
 test_that("gcs requests report the GCS error message and do not retry 403", {
@@ -210,22 +467,34 @@ test_that("a media upload retries a transient status and a dropped connection", 
     503,
     200
   )
-  local_curl_outcomes(recorder, transient_outcome_list)
+  local_curl_outcomes(
+    recorder,
+    transient_outcome_list,
+    metadata_pattern = "^https://storage.googleapis.com/storage/v1/b/"
+  )
 
   metadata_list <- gcs_upload_raw(body, "b", "o", token = "t")
+  upload_urls <- recorder$urls[-1]
 
-  expect_length(recorder$urls, 2)
+  expect_length(upload_urls, 2)
+  expect_match(upload_urls, "ifGenerationMatch=0")
   expect_equal(metadata_list$generation, "1700000000000000")
 
   dropped_outcome_list <- list(
     "drop",
     200
   )
-  local_curl_outcomes(recorder, dropped_outcome_list)
+  local_curl_outcomes(
+    recorder,
+    dropped_outcome_list,
+    metadata_pattern = "^https://storage.googleapis.com/storage/v1/b/"
+  )
 
   metadata_list <- gcs_upload_raw(body, "b", "o", token = "t")
+  upload_urls <- recorder$urls[-1]
 
-  expect_length(recorder$urls, 2)
+  expect_length(upload_urls, 2)
+  expect_match(upload_urls, "ifGenerationMatch=0")
   expect_equal(metadata_list$generation, "1700000000000000")
 })
 
@@ -233,19 +502,18 @@ test_that("an upload that GCS rejects for its MD5 hash stops without a retry", {
   recorder <- new.env()
   body <- charToRaw("hello")
   rejecting_mock <- function(error_message) {
-    recording_mock(
-      recorder,
-      function(req) {
-        httr2::response_json(
-          status_code = 400,
-          body = list(
-            error = list(
-              message = error_message
-            )
+    rejecting_respond <- function(req) {
+      httr2::response_json(
+        status_code = 400,
+        body = list(
+          error = list(
+            message = error_message
           )
         )
-      }
-    )
+      )
+    }
+    absent_respond <- answer_absent_object(rejecting_respond)
+    recording_mock(recorder, absent_respond)
   }
   md5_message <- paste(
     "Provided MD5 hash \"XUFAKrxLKna5cZ2REBfFkg==\" doesn't match",
@@ -257,7 +525,8 @@ test_that("an upload that GCS rejects for its MD5 hash stops without a retry", {
     gcs_upload_raw(body, "b", "o", token = "t")
   ) |>
     expect_error("do not match their MD5 hash")
-  expect_length(recorder$requests, 1)
+  # The metadata read, then one upload request.
+  expect_length(recorder$requests, 2)
   other_error <- httr2::with_mocked_responses(
     rejecting_mock("Invalid argument."),
     gcs_upload_raw(body, "b", "o", token = "t")
@@ -446,7 +715,7 @@ test_that("gcs_write_parquet and gcs_read_parquet round-trip a data frame", {
     mock,
     gcs_write_parquet(profile_data, "b", "dir/file.parquet", token = "t")
   )
-  stored <- recorder$requests[[1]]$body$data
+  stored <- recorder$requests[[2]]$body$data
 
   result_data <- httr2::with_mocked_responses(
     function(req) httr2::response(status_code = 200, body = stored),
@@ -470,14 +739,14 @@ test_that("gcs_write_csv and gcs_read_csv round-trip through the same transfer p
     mock,
     gcs_write_csv(input_data, "b", "dir/file.csv", meta = TRUE, token = "t")
   )
-  stored <- recorder$requests[[1]]$body$data
+  stored <- recorder$requests[[2]]$body$data
 
   result_data <- httr2::with_mocked_responses(
     function(req) httr2::response(status_code = 200, body = stored),
     gcs_read_csv("b", "dir/file.csv", clean_names = FALSE, token = "t")
   )
 
-  expect_equal(recorder$requests[[1]]$body$content_type, "text/csv")
+  expect_equal(recorder$requests[[2]]$body$content_type, "text/csv")
   expect_equal(metadata_list$path, "gs://b/dir/file.csv")
   expect_named(result_data, "Doc Num")
   expect_equal(result_data$`Doc Num`, 1:2)
@@ -692,9 +961,10 @@ test_that("tar_gcs_csv builds a namespaced write command", {
   expect_match(command, "ojoutils::gcs_write_csv\\(x")
 })
 
-# A fake resumable session that stores bytes like GCS does. `fail_at` lists
-# chunk requests (by number) that return 503 before storing anything, and
-# `partial` stores only this many bytes of each chunk when set.
+# A fake resumable session that stores bytes like GCS does. It answers the
+# metadata read with 404, as for a new object. `fail_at` lists chunk requests
+# (by number) that return 503 before storing anything, and `partial` stores
+# only this many bytes of each chunk when set.
 fake_resumable_session <- function(recorder, total_size, fail_at = integer(), partial = NULL) {
   recorder$requests <- list()
   recorder$stored <- raw()
@@ -710,6 +980,11 @@ fake_resumable_session <- function(recorder, total_size, fail_at = integer(), pa
         req
       )
     )
+
+    if (is_metadata_read(req)) {
+      absent_resp <- not_found_response()
+      return(absent_resp)
+    }
 
     if (grepl("uploadType=resumable", req$url)) {
       session_resp <- httr2::response(status_code = 200, headers = session_headers_list)
@@ -785,7 +1060,7 @@ test_that("a resumable upload sends 256 KiB-aligned chunks and returns the objec
     gcs_upload_raw(body, "b", "big.bin", upload_type = "resumable", chunk_size = chunk_size, token = "t")
   )
 
-  content_ranges <- recorder$requests[-1] |>
+  content_ranges <- recorder$requests[-(1:2)] |>
     purrr::map_chr(function(req) httr2::req_get_headers(req, redacted = "reveal")[["Content-Range"]])
   expected_ranges <- c(
     "bytes 0-262143/525288",
@@ -793,7 +1068,7 @@ test_that("a resumable upload sends 256 KiB-aligned chunks and returns the objec
     "bytes 524288-525287/525288"
   )
 
-  hash_header_list <- recorder$requests[-1] |>
+  hash_header_list <- recorder$requests[-(1:2)] |>
     purrr::map(function(req) {
       httr2::req_get_headers(req, redacted = "reveal")[["X-Goog-Hash"]]
     })
@@ -801,7 +1076,7 @@ test_that("a resumable upload sends 256 KiB-aligned chunks and returns the objec
     openssl::base64_encode()
   expected_header <- paste0("md5=", body_hash)
 
-  expect_match(recorder$requests[[1]]$url, "uploadType=resumable")
+  expect_match(recorder$requests[[2]]$url, "uploadType=resumable")
   expect_equal(content_ranges, expected_ranges)
   # Only the final chunk carries the MD5 hash of the whole object.
   expect_null(hash_header_list[[1]])
@@ -937,10 +1212,13 @@ test_that("a resumable upload of an empty object finishes with one request", {
     gcs_upload_raw(empty_bytes, "b", "empty.txt", upload_type = "resumable", token = "t")
   )
 
-  final_headers <- recorder$requests[[2]] |>
-    httr2::req_get_headers(redacted = "reveal")
+  session_requests <- recorder$requests |>
+    purrr::keep(function(req) startsWith(req$url, "https://session.example/"))
 
-  expect_length(recorder$requests, 2)
+  expect_length(recorder$requests, 3)
+  expect_length(session_requests, 1)
+  final_headers <- session_requests[[1]] |>
+    httr2::req_get_headers(redacted = "reveal")
   # The MD5 hash of zero bytes.
   expect_equal(final_headers$`X-Goog-Hash`, "md5=1B2M2Y8AsgTpgAmY7PhCfg==")
   expect_equal(metadata_list$path, "gs://b/empty.txt")
@@ -954,7 +1232,7 @@ test_that("a resumable upload that GCS rejects for its MD5 hash at the final chu
   )
   mock <- recording_mock(
     recorder,
-    function(req) {
+    answer_absent_object(function(req) {
       if (grepl("uploadType=resumable", req$url, fixed = TRUE)) {
         session_resp <- httr2::response(
           status_code = 200,
@@ -971,7 +1249,7 @@ test_that("a resumable upload that GCS rejects for its MD5 hash at the final chu
           )
         )
       )
-    }
+    })
   )
 
   httr2::with_mocked_responses(
@@ -979,7 +1257,8 @@ test_that("a resumable upload that GCS rejects for its MD5 hash at the final chu
     gcs_upload_raw(body, "b", "o", upload_type = "resumable", token = "t")
   ) |>
     expect_error("do not match their MD5 hash")
-  expect_length(recorder$requests, 2)
+  # The metadata read, the session start, and the final chunk.
+  expect_length(recorder$requests, 3)
 })
 
 test_that("auto uploads use a resumable session only above the threshold", {
@@ -994,14 +1273,14 @@ test_that("auto uploads use a resumable session only above the threshold", {
     small_mock,
     gcs_upload_raw(small_body, "b", "o", resumable_threshold = 100, token = "t")
   )
-  small_first_url <- recorder$requests[[1]]$url
+  small_first_url <- recorder$requests[[2]]$url
   large_mock <- fake_resumable_session(recorder, large_size)
 
   httr2::with_mocked_responses(
     large_mock,
     gcs_upload_raw(large_body, "b", "o", resumable_threshold = 100, chunk_size = 256 * 1024, token = "t")
   )
-  large_first_url <- recorder$requests[[1]]$url
+  large_first_url <- recorder$requests[[2]]$url
 
   expect_match(small_first_url, "uploadType=media")
   expect_match(large_first_url, "uploadType=resumable")

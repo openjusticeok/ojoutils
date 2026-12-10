@@ -25,7 +25,13 @@ the bucket (e.g., "folder/subfolder/filename.csv").}
 \item{meta}{Logical. If \code{TRUE}, returns a list with object metadata. If \code{FALSE}
 (default), returns the GCS path invisibly.}
 
-\item{overwrite}{Logical. If \code{FALSE}, stop when the object already exists.}
+\item{overwrite}{Logical. If \code{TRUE} (the default), replace the object unless
+another writer changes it during the upload. If \code{FALSE}, stop when the
+object already exists with different content. Both settings send a
+generation precondition, as Google's
+\href{https://cloud.google.com/storage/docs/request-preconditions}{request preconditions}
+guidance recommends; see Details. With \code{TRUE}, an account that cannot
+read objects uploads without a precondition.}
 
 \item{upload_type}{\code{"auto"}, \code{"media"}, or \code{"resumable"}.}
 
@@ -49,7 +55,9 @@ package. Optionally returns metadata about the uploaded object.
 }
 \details{
 The data frame is serialized with \code{\link[arrow:write_csv_arrow]{arrow::write_csv_arrow()}} in memory and
-uploaded with \code{\link[=gcs_upload_raw]{gcs_upload_raw()}}. No temporary file is written.
+uploaded with \code{\link[=gcs_upload_raw]{gcs_upload_raw()}}. No temporary file is written. The upload
+method, its retries, and the generation precondition that \code{overwrite}
+selects work as the Details of \code{\link[=gcs_upload_raw]{gcs_upload_raw()}} describe.
 
 When \code{meta = TRUE}, the function returns the metadata from the upload
 response, including:

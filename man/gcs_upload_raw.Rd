@@ -28,7 +28,13 @@ gcs_upload_raw(
 \item{content_type}{Character string. The MIME type that GCS records for
 the object.}
 
-\item{overwrite}{Logical. If \code{FALSE}, stop when the object already exists.}
+\item{overwrite}{Logical. If \code{TRUE} (the default), replace the object unless
+another writer changes it during the upload. If \code{FALSE}, stop when the
+object already exists with different content. Both settings send a
+generation precondition, as Google's
+\href{https://cloud.google.com/storage/docs/request-preconditions}{request preconditions}
+guidance recommends; see Details. With \code{TRUE}, an account that cannot
+read objects uploads without a precondition.}
 
 \item{upload_type}{\code{"auto"}, \code{"media"}, or \code{"resumable"}.}
 
@@ -76,9 +82,42 @@ final chunk of a resumable upload. When the bytes that GCS receives do not
 match it, GCS answers 400 and stores nothing, and the function stops
 instead of retrying.
 
-If \code{overwrite = FALSE}, the request sends \code{ifGenerationMatch=0}. GCS then
-refuses the upload with status 412 when the object already exists, and the
-function stops.
+Every upload sends a generation precondition (\code{ifGenerationMatch}), so a
+retried request cannot replace an object that another request stored, as
+Google's
+\href{https://cloud.google.com/storage/docs/request-preconditions}{request preconditions}
+guidance recommends:
+\itemize{
+\item If \code{overwrite = FALSE}, the precondition is \code{0}, so GCS stores the object
+only when no object of that name exists.
+\item If \code{overwrite = TRUE}, the function first reads the object's metadata. The
+precondition is the object's current generation, or \code{0} when GCS answers
+404, so GCS stores the object only when no other writer changed it after
+that read. If the read answers 403 because the account cannot read objects
+(for example it has only \code{roles/storage.objectCreator}), the upload sends
+no precondition, as uploads did before ojoutils 0.4.0, and the function
+shows a message once per session for each bucket. A retried upload can
+then save the object twice. Granting \code{storage.objects.get}, for example
+through \code{roles/storage.objectViewer} or \code{roles/storage.objectUser}, turns
+the precondition back on. Any other error from the read stops the upload.
+}
+
+Retries send the same precondition. A media upload sends it with the
+request, and a resumable upload sends it when the session starts. When GCS
+refuses the upload with status 412, at the media request, at the session
+start, or at the final chunk, the function reads the stored object's
+metadata and compares its MD5 hash with the MD5 hash of \code{raw}:
+\itemize{
+\item If the hashes match, an earlier attempt or another writer stored the same
+bytes, and the function returns the stored object's metadata.
+\item If they differ and \code{overwrite = FALSE}, the function stops, because GCS
+already holds different content.
+\item If they differ and \code{overwrite = TRUE}, the function stops, because another
+writer changed the object after the function read it. Running the upload
+again replaces the object.
+\item If the stored object is a composite object, it has no MD5 hash, so the
+function stops and says that it cannot compare the bytes.
+}
 
 Both methods hold the whole object in memory. A resumable upload limits how
 much is resent after a failure; it does not reduce memory use.
