@@ -21,6 +21,7 @@
 
 ## Deprecations
 
+- `gcs_auth_bucket()` is deprecated and warns when called. The ojoutils GCS helpers sign in on each call, so they no longer need it. To sign in googleCloudStorageR directly, use `googleCloudStorageR::gcs_auth(token = gcs_token())` and `googleCloudStorageR::gcs_global_bucket()`. It still works in 0.4.0, and googleCloudStorageR stays in Imports until a later release removes the function.
 - `gcs_read_csv()` still cleans column names by default, but it now warns that the cleaning is deprecated. ojoutils 0.5.0 moves the cleaning out of `gcs_read_csv()` and deprecates the `clean_names` argument, and a later release removes the argument. To keep clean names, pipe the result into `janitor::clean_names()`: `gcs_read_csv(bucket, object, clean_names = FALSE) |> janitor::clean_names()`. Passing `clean_names = FALSE` gets the 0.5.0 behavior now and does not warn in 0.4.0.
 
 ## Bug Fixes

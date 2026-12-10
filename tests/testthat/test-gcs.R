@@ -203,6 +203,31 @@ fake_curl_response <- function(url, status) {
   )
 }
 
+test_that("gcs_auth_bucket still signs in googleCloudStorageR and warns that it is deprecated", {
+  withr::local_options(lifecycle_verbosity = "warning")
+  recorder <- new.env()
+  local_mocked_bindings(gcs_token = function(scopes) "test-token")
+  local_mocked_bindings(
+    gcs_auth = function(token) {
+      recorder$token <- token
+    },
+    gcs_global_bucket = function(bucket) {
+      recorder$bucket <- bucket
+    },
+    .package = "googleCloudStorageR"
+  )
+
+  expect_warning(
+    bucket <- gcs_auth_bucket("my-bucket"),
+    "gcs_global_bucket",
+    class = "lifecycle_warning_deprecated"
+  )
+
+  expect_equal(bucket, "my-bucket")
+  expect_equal(recorder$token, "test-token")
+  expect_equal(recorder$bucket, "my-bucket")
+})
+
 test_that("gcs_upload_raw sends a media upload with bearer auth and returns metadata", {
   recorder <- new.env()
   body <- charToRaw("hello")

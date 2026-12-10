@@ -1,23 +1,23 @@
-#' Authenticate with Google Cloud Storage
+#' Authenticate with Google Cloud Storage (deprecated)
 #'
 #' @description
-#' Authenticates with Google Cloud Storage (GCS) using the gargle package for
-#' OAuth2 token fetching, then sets the specified bucket as the global bucket
-#' for subsequent `googleCloudStorageR` operations.
+#' `gcs_auth_bucket()` is deprecated. The ojoutils GCS helpers sign in on each
+#' call with [gcs_token()], so they no longer need it. To sign in
+#' googleCloudStorageR directly, call
+#' `googleCloudStorageR::gcs_auth(token = gcs_token())` and
+#' [googleCloudStorageR::gcs_global_bucket()].
 #'
 #' @details
-#' This function fetches a token with cloud-platform scope through
-#' [gcs_token()], then authenticates with `googleCloudStorageR`. The token
-#' belongs to the account in the Application Default Credentials file. It sets
-#' the global bucket so that subsequent `googleCloudStorageR` operations don't
-#' need to specify the bucket parameter repeatedly.
+#' The function still works, and it warns that it is deprecated. It fetches a
+#' token with cloud-platform scope through [gcs_token()], authenticates
+#' `googleCloudStorageR` with it, and sets the global bucket so that later
+#' `googleCloudStorageR` operations don't need the bucket parameter. The token
+#' belongs to the account in the Application Default Credentials file.
 #'
-#' The `gcs_read_*()`, `gcs_write_*()`, `gcs_list_objects()`, and transfer
-#' helpers in this package do not use this global state. They fetch their own
-#' token with [gcs_token()] or use the `token` argument.
-#'
-#' The function returns the bucket name invisibly, making it suitable for use
-#' in pipelines where you want to authenticate and continue processing.
+#' The `gcs_read_*()`, `gcs_write_*()`, `gcs_list_objects()`,
+#' `gcs_open_dataset()`, and transfer helpers in this package do not use this
+#' global state. They fetch their own token with [gcs_token()] or use the
+#' `token` argument.
 #'
 #' @param bucket Character string. The name of the GCS bucket to set as the
 #'   global bucket for subsequent operations.
@@ -26,11 +26,9 @@
 #'
 #' @examples
 #' \dontrun{
-#' # Authenticate and set a specific bucket as global
-#' gcs_auth_bucket("my-project-data")
-#'
-#' # Can be used in a pipeline
-#' "my-project-data" |> gcs_auth_bucket()
+#' # Instead of gcs_auth_bucket("my-project-data"):
+#' googleCloudStorageR::gcs_auth(token = gcs_token())
+#' googleCloudStorageR::gcs_global_bucket("my-project-data")
 #' }
 #'
 #' @seealso [googleCloudStorageR::gcs_auth()] for more authentication options
@@ -38,6 +36,15 @@
 #' @importFrom googleCloudStorageR gcs_auth gcs_global_bucket
 #' @export
 gcs_auth_bucket <- function(bucket) {
+  lifecycle::deprecate_warn(
+    when = "0.4.0",
+    what = "gcs_auth_bucket()",
+    details = c(
+      "i" = "ojoutils GCS helpers sign in on each call, so they no longer need it.",
+      "i" = "To sign in googleCloudStorageR directly, use `googleCloudStorageR::gcs_auth(token = gcs_token())` and `googleCloudStorageR::gcs_global_bucket()`."
+    )
+  )
+
   token <- gcs_token(scopes = cloud_platform_scope)
   googleCloudStorageR::gcs_auth(token = token)
   googleCloudStorageR::gcs_global_bucket(bucket = bucket)
