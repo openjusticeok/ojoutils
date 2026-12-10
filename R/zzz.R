@@ -7,6 +7,7 @@
       "i" = "ojoutils still works, but reads download each whole object into memory instead of streaming it.",
       "*" = "Large files need memory for the whole file.",
       "*" = "{.arg col_select} does not reduce what is downloaded.",
+      "*" = "{.fn gcs_open_dataset} is not available.",
       "i" = "To install arrow with GCS support, see {.url https://arrow.apache.org/docs/r/articles/install.html}."
     ))
   }

@@ -1618,6 +1618,68 @@ gcs_read_excel <- function(
     fastexcel::read_excel(..., as = "tibble")
 }
 
+# Datasets ===================================================================
+
+#' Open objects in Google Cloud Storage as a lazy arrow dataset
+#'
+#' @description
+#' Opens one GCS object, or every object under a prefix, as an arrow Dataset
+#' with [arrow::open_dataset()]. dplyr verbs on the dataset build a query, and
+#' [dplyr::collect()] runs it and returns a tibble.
+#'
+#' @details
+#' The dataset reads through arrow's GCS filesystem, authenticated with
+#' `token`, the same token as the other GCS helpers. Nothing is read until the
+#' query runs. For Parquet files, arrow then reads only the columns that the
+#' query uses.
+#'
+#' Lazy datasets need arrow built with GCS support
+#' ([arrow::arrow_with_gcs()]). Without it, the function stops. To read one
+#' object into memory instead, use [gcs_read_parquet()] or [gcs_read_csv()].
+#'
+#' @inheritParams gcs_download_raw
+#' @param bucket Character string. The name of the GCS bucket.
+#' @param object Character string. The name of one object, such as
+#'   `"processed/profile.parquet"`, or a prefix that holds many
+#'   objects, such as `"processed"`.
+#' @param ... Additional arguments passed to [arrow::open_dataset()], such as
+#'   `format = "csv"` (the default is `"parquet"`) or `partitioning`.
+#'
+#' @return An arrow `FileSystemDataset`.
+#'
+#' @examples
+#' \dontrun{
+#' library(dplyr)
+#'
+#' # Read the 2026 admissions from every Parquet file under the prefix
+#' admissions <- gcs_open_dataset("my-project-data", "processed") |>
+#'   filter(admit_date >= as.Date("2026-01-01")) |>
+#'   select(doc_num, admit_date) |>
+#'   collect()
+#'
+#' # Open CSV files instead of Parquet files
+#' cases <- gcs_open_dataset("my-project-data", "raw/cases", format = "csv")
+#' }
+#'
+#' @export
+gcs_open_dataset <- function(bucket, object, token = gcs_token(), ...) {
+  check_gcs_location(bucket, object)
+
+  if (!arrow::arrow_with_gcs()) {
+    cli::cli_abort(c(
+      "Lazy datasets need arrow built with GCS support.",
+      "i" = "{.code arrow::arrow_with_gcs()} returns {.code FALSE} in this session.",
+      "i" = "To read one object into memory, use {.fn gcs_read_parquet} or {.fn gcs_read_csv}."
+    ))
+  }
+
+  filesystem <- gcs_arrow_filesystem(token)
+
+  paste0(bucket, "/", object) |>
+    filesystem$path() |>
+    arrow::open_dataset(...)
+}
+
 # Targets ====================================================================
 
 tar_gcs_write <- function(name_string, data_expr, writer, bucket, object, ...) {

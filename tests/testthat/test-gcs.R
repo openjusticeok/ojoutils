@@ -867,6 +867,72 @@ test_that("gcs_read_parquet passes ... to arrow::read_parquet()", {
   expect_named(result_data, "x")
 })
 
+test_that("gcs_open_dataset opens a prefix as a lazy dataset with the helpers' token", {
+  local_mocked_bindings(arrow_with_gcs = function() TRUE, .package = "arrow")
+  recorder <- new.env()
+  bucket_folder <- local_bucket_folder()
+  second_path <- fs::path(bucket_folder, "b", "dir", "file-2.parquet")
+  data.frame(x = 4:5, y = letters[4:5]) |>
+    arrow::write_parquet(second_path)
+  local_mocked_bindings(
+    gcs_arrow_filesystem = function(token) {
+      recorder$token <- token
+      arrow::SubTreeFileSystem$create(bucket_folder)
+    }
+  )
+  expected_x <- c(
+    3L,
+    4L,
+    5L
+  )
+
+  lazy_data <- gcs_open_dataset("b", "dir", token = "t")
+  result_data <- lazy_data |>
+    dplyr::filter(x >= 3) |>
+    dplyr::collect()
+
+  expect_s3_class(lazy_data, "FileSystemDataset")
+  expect_equal(recorder$token, "t")
+  result_data$x |>
+    sort() |>
+    expect_equal(expected_x)
+})
+
+test_that("gcs_open_dataset passes ... to arrow::open_dataset()", {
+  local_mocked_bindings(arrow_with_gcs = function() TRUE, .package = "arrow")
+  bucket_folder <- withr::local_tempdir()
+  csv_path <- fs::path(bucket_folder, "b", "raw", "cases.csv")
+  fs::path_dir(csv_path) |>
+    fs::dir_create()
+  csv_path |>
+    writeLines(
+      text = c(
+        "case_id,county",
+        "CF-1,tulsa"
+      )
+    )
+  local_mocked_bindings(
+    gcs_arrow_filesystem = function(token) {
+      arrow::SubTreeFileSystem$create(bucket_folder)
+    }
+  )
+
+  result_data <- gcs_open_dataset("b", "raw", token = "t", format = "csv") |>
+    dplyr::collect()
+
+  expect_equal(result_data$case_id, "CF-1")
+})
+
+test_that("gcs_open_dataset stops without arrow's GCS support before it reads the token", {
+  local_mocked_bindings(arrow_with_gcs = function() FALSE, .package = "arrow")
+  # Forcing this promise stops with "the token was read". delayedAssign()
+  # needs the unevaluated stop() call as its argument, so it cannot be piped.
+  delayedAssign("unread_token", stop("the token was read")) # nolint: inline_nested_calls_linter.
+
+  gcs_open_dataset("b", "dir", token = unread_token) |>
+    expect_error("arrow built with GCS support")
+})
+
 test_that("gcs_read_excel reads the downloaded bytes and keeps the stored names", {
   skip_if_not_installed("fastexcel")
   recorder <- new.env()

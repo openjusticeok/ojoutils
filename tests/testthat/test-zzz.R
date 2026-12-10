@@ -12,6 +12,11 @@ test_that("the load warning describes the download fallback when arrow lacks GCS
   expect_match(warning_text, "col_select")
   expect_match(
     warning_text,
+    "`gcs_open_dataset()` is not available",
+    fixed = TRUE
+  )
+  expect_match(
+    warning_text,
     "arrow.apache.org/docs/r/articles/install.html",
     fixed = TRUE
   )
