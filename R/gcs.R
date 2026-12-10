@@ -336,26 +336,40 @@ stop_gcs_checksum_rejection <- function(error, bucket, object) {
 #' Upload raw bytes to Google Cloud Storage
 #'
 #' @description
-#' Uploads a raw vector to one GCS object with a single media upload request.
+#' Uploads a raw vector to one GCS object, with a single media upload request
+#' or a resumable upload.
 #'
 #' @details
-#' The request makes up to 5 attempts when GCS returns status 408, 429, 500,
-#' 502, 503, or 504, or when the connection drops or times out. These are the
+#' `upload_type` selects the upload method:
+#'
+#' - `"media"` sends the whole object in one request.
+#' - `"resumable"` starts an upload session and sends the object in chunks of
+#'   `chunk_size` bytes. When a chunk fails with status 408, 429, 500, 502,
+#'   503, or 504, or with a connection error, the function waits a random 1
+#'   to 2, 1 to 4, 1 to 8, ... seconds (at most 60), asks GCS how many bytes
+#'   it already holds, and resumes from there, up to `max_tries` times per chunk.
+#' - `"auto"` (the default) uses a resumable upload when `raw` is larger than
+#'   `resumable_threshold` bytes, and a media upload otherwise.
+#'
+#' A media upload makes up to `max_tries` attempts on the same statuses, and
+#' when the connection drops or times out. These are the
 #' transient errors in Google's
 #' [retry strategy](https://cloud.google.com/storage/docs/retry-strategy).
 #' Any other error status stops with the message that GCS returned.
 #'
-#' The request sends the MD5 hash of `raw` in the `X-Goog-Hash` header, as
+#' The upload sends the MD5 hash of `raw` in the `X-Goog-Hash` header, as
 #' Google's [data validation](https://cloud.google.com/storage/docs/data-validation)
-#' guidance describes. When the bytes that GCS receives do not match it, GCS
-#' answers 400 and stores nothing, and the function stops instead of retrying.
+#' guidance describes: with the one request of a media upload, and with the
+#' final chunk of a resumable upload. When the bytes that GCS receives do not
+#' match it, GCS answers 400 and stores nothing, and the function stops
+#' instead of retrying.
 #'
 #' If `overwrite = FALSE`, the request sends `ifGenerationMatch=0`. GCS then
 #' refuses the upload with status 412 when the object already exists, and the
 #' function stops.
 #'
-#' A single media upload holds the whole object in memory. GCS accepts media
-#' uploads up to 5 TiB, but large objects need memory equal to their size.
+#' Both methods hold the whole object in memory. A resumable upload limits how
+#' much is resent after a failure; it does not reduce memory use.
 #'
 #' @param raw Raw vector to upload.
 #' @param bucket Character string. The destination bucket.
@@ -364,6 +378,12 @@ stop_gcs_checksum_rejection <- function(error, bucket, object) {
 #' @param content_type Character string. The MIME type that GCS records for
 #'   the object.
 #' @param overwrite Logical. If `FALSE`, stop when the object already exists.
+#' @param upload_type `"auto"`, `"media"`, or `"resumable"`.
+#' @param resumable_threshold Number of bytes above which `"auto"` uses a
+#'   resumable upload. Defaults to 5 MiB.
+#' @param chunk_size Number of bytes per resumable chunk. Must be a positive
+#'   multiple of 256 KiB (262,144 bytes), as GCS requires. Defaults to 8 MiB.
+#' @param max_tries Number of attempts per request or chunk.
 #' @param token A token from [gcs_token()] or an access token string.
 #'
 #' @return A list with the `path`, `md5_hash`, `generation`, `size`, and
@@ -373,6 +393,10 @@ stop_gcs_checksum_rejection <- function(error, bucket, object) {
 #' \dontrun{
 #' charToRaw("hello") |>
 #'   gcs_upload_raw("my-project-data", "notes/hello.txt", "text/plain")
+#'
+#' # Force a resumable upload for an unreliable connection
+#' parquet_raw(mtcars) |>
+#'   gcs_upload_raw("my-project-data", "output/mtcars.parquet", upload_type = "resumable")
 #' }
 #'
 #' @export
@@ -382,9 +406,18 @@ gcs_upload_raw <- function(
   object,
   content_type = "application/octet-stream",
   overwrite = TRUE,
+  upload_type = c(
+    "auto",
+    "media",
+    "resumable"
+  ),
+  resumable_threshold = 5 * 1024^2,
+  chunk_size = 8 * 1024^2,
+  max_tries = 5,
   token = gcs_token()
 ) {
   check_gcs_location(bucket, object)
+  upload_type <- rlang::arg_match(upload_type)
 
   if (!is.raw(raw)) {
     cli::cli_abort("{.arg raw} must be a raw vector, not {.obj_type_friendly {raw}}.")
@@ -394,16 +427,78 @@ gcs_upload_raw <- function(
     cli::cli_abort("{.arg overwrite} must be `TRUE` or `FALSE`.")
   }
 
-  url <- paste0(
+  check_chunk_size(chunk_size)
+
+  if (upload_type == "auto") {
+    upload_type <- if (length(raw) > resumable_threshold) {
+      "resumable"
+    } else {
+      "media"
+    }
+  }
+
+  resource <- tryCatch(
+    {
+      if (upload_type == "media") {
+        gcs_upload_media(
+          raw,
+          bucket,
+          object,
+          content_type,
+          overwrite,
+          max_tries,
+          token
+        )
+      } else {
+        gcs_upload_resumable(
+          raw,
+          bucket,
+          object,
+          content_type,
+          overwrite,
+          chunk_size,
+          max_tries,
+          token
+        )
+      }
+    },
+    httr2_http_400 = function(error) {
+      stop_gcs_checksum_rejection(error, bucket, object)
+    }
+  )
+
+  gcs_object_metadata(bucket, object, resource)
+}
+
+check_chunk_size <- function(chunk_size, call = rlang::caller_env()) {
+  quantum <- 256 * 1024
+  is_valid <- rlang::is_scalar_double(chunk_size) || rlang::is_scalar_integer(chunk_size)
+
+  if (!is_valid || is.na(chunk_size) || chunk_size <= 0 || chunk_size %% quantum != 0) {
+    cli::cli_abort(
+      "{.arg chunk_size} must be a positive multiple of 262,144 bytes (256 KiB).",
+      call = call
+    )
+  }
+
+  invisible(chunk_size)
+}
+
+gcs_bucket_upload_url <- function(bucket) {
+  paste0(
     gcs_upload_url,
     "/b/",
     utils::URLencode(bucket, reserved = TRUE),
     "/o"
   )
+}
+
+gcs_upload_media <- function(raw, bucket, object, content_type, overwrite, max_tries, token) {
+  url <- gcs_bucket_upload_url(bucket)
 
   # GCS checks the bytes against this MD5 hash before it stores them.
   upload_hash <- gcs_md5_header(raw)
-  request <- gcs_request(url, token) |>
+  request <- gcs_request(url, token, max_tries = max_tries) |>
     httr2::req_url_query(
       uploadType = "media",
       name = object
@@ -416,16 +511,303 @@ gcs_upload_raw <- function(
       httr2::req_url_query(ifGenerationMatch = 0)
   }
 
-  resource <- tryCatch(
-    request |>
-      httr2::req_perform() |>
-      httr2::resp_body_json(),
-    httr2_http_400 = function(error) {
-      stop_gcs_checksum_rejection(error, bucket, object)
+  request |>
+    httr2::req_perform() |>
+    httr2::resp_body_json()
+}
+
+# Resumable Upload ============================================================
+
+#' Upload raw bytes through a GCS resumable upload session
+#'
+#' @return The object resource that GCS returned for the final chunk.
+#' @noRd
+gcs_upload_resumable <- function(raw, bucket, object, content_type, overwrite, chunk_size, max_tries, token) {
+  total_size <- length(raw)
+  session_url <- start_gcs_upload_session(bucket, object, content_type, total_size, overwrite, max_tries, token)
+  # GCS checks the whole object against the hash on the final chunk:
+  # https://cloud.google.com/storage/docs/data-validation
+  upload_hash <- gcs_md5_header(raw)
+
+  # An empty object finishes with one request that declares the size.
+  if (total_size == 0) {
+    empty_chunk <- raw()
+    final_resp <- send_gcs_upload_chunk(
+      session_url,
+      empty_chunk,
+      0,
+      total_size,
+      upload_hash,
+      token
+    )
+    final_resource <- httr2::resp_body_json(final_resp)
+    return(final_resource)
+  }
+
+  next_byte <- 0
+
+  repeat {
+    chunk_end <- min(next_byte + chunk_size, total_size)
+    chunk <- raw[seq.int(next_byte + 1, chunk_end)]
+    chunk_result <- send_gcs_chunk_with_retry(
+      session_url,
+      chunk,
+      next_byte,
+      total_size,
+      upload_hash,
+      max_tries,
+      token
+    )
+
+    if (chunk_result$complete) {
+      return(chunk_result$resource)
     }
+
+    next_byte <- chunk_result$next_byte
+  }
+}
+
+start_gcs_upload_session <- function(bucket, object, content_type, total_size, overwrite, max_tries, token) {
+  metadata_list <- list(
+    name = object,
+    contentType = content_type
   )
 
-  gcs_object_metadata(bucket, object, resource)
+  upload_url <- gcs_bucket_upload_url(bucket)
+
+  request <- gcs_request(upload_url, token, max_tries = max_tries) |>
+    httr2::req_url_query(uploadType = "resumable") |>
+    httr2::req_headers(
+      `X-Upload-Content-Type` = content_type,
+      `X-Upload-Content-Length` = format(total_size, scientific = FALSE)
+    ) |>
+    httr2::req_body_json(metadata_list)
+
+  if (!overwrite) {
+    request <- request |>
+      httr2::req_url_query(ifGenerationMatch = 0)
+  }
+
+  session_url <- request |>
+    httr2::req_perform() |>
+    httr2::resp_header("location")
+
+  if (is.null(session_url) || !nzchar(session_url)) {
+    cli::cli_abort("GCS did not return a resumable upload session URL.")
+  }
+
+  session_url
+}
+
+#' Send one chunk, and resume after a transient failure
+#'
+#' @return A list with `complete`, `resource` (when complete), and
+#'   `next_byte`, the zero-based offset of the next byte to send.
+#' @noRd
+send_gcs_chunk_with_retry <- function(
+  session_url,
+  chunk,
+  start_byte,
+  total_size,
+  upload_hash,
+  max_tries,
+  token
+) {
+  for (attempt in seq_len(max_tries)) {
+    resp <- tryCatch(
+      send_gcs_upload_chunk(
+        session_url,
+        chunk,
+        start_byte,
+        total_size,
+        upload_hash,
+        token
+      ),
+      httr2_failure = function(error) NULL
+    )
+
+    if (!is.null(resp) && !gcs_is_transient(resp)) {
+      chunk_end_byte <- start_byte + length(chunk)
+      chunk_result_list <- read_gcs_chunk_response(resp, chunk_end_byte)
+      return(chunk_result_list)
+    }
+
+    if (attempt == max_tries) {
+      break
+    }
+
+    gcs_wait_before_retry(attempt)
+
+    # Ask GCS how much it holds; it may have stored part of the failed chunk.
+    # A status check that loses its connection uses up this attempt only.
+    status_resp <- tryCatch(
+      query_gcs_upload_status(session_url, total_size, token),
+      httr2_failure = function(error) NULL
+    )
+
+    if (is.null(status_resp)) {
+      next
+    }
+
+    status_result_list <- read_gcs_chunk_response(status_resp, start_byte)
+
+    if (status_result_list$complete || status_result_list$next_byte > start_byte) {
+      return(status_result_list)
+    }
+  }
+
+  cli::cli_abort(
+    "The resumable upload failed {max_tries} time{?s} at byte {format(start_byte, big.mark = ',')}."
+  )
+}
+
+# Exponential backoff with jitter, as Google's retry strategy recommends
+# (https://cloud.google.com/storage/docs/retry-strategy, "Exponential backoff
+# algorithm"), so that a 429 or 503 response is not followed by an immediate
+# resend and many clients do not resend at once. The wait is a uniform draw
+# from 1 to 2^attempt seconds, at most 60, as in httr2's default backoff,
+# which the media upload and the session start use: 1 to 2, 1 to 4, 1 to 8,
+# ... seconds.
+gcs_wait_before_retry <- function(attempt) {
+  gcs_backoff_seconds(attempt) |>
+    gcs_sleep()
+}
+
+gcs_backoff_seconds <- function(attempt) {
+  ceiling_seconds <- 2^attempt
+
+  stats::runif(1, min = 1, max = ceiling_seconds) |>
+    min(60) |>
+    round(1)
+}
+
+gcs_sleep <- function(seconds) {
+  Sys.sleep(seconds)
+}
+
+# The final chunk carries `upload_hash`, the MD5 hash of the whole object.
+send_gcs_upload_chunk <- function(
+  session_url,
+  chunk,
+  start_byte,
+  total_size,
+  upload_hash,
+  token
+) {
+  total_text <- format(total_size, scientific = FALSE)
+  content_range <- if (length(chunk) == 0) {
+    paste0("bytes */", total_text)
+  } else {
+    paste0(
+      "bytes ",
+      format(start_byte, scientific = FALSE),
+      "-",
+      format(start_byte + length(chunk) - 1, scientific = FALSE),
+      "/",
+      total_text
+    )
+  }
+
+  is_final_chunk <- start_byte + length(chunk) == total_size
+  final_hash <- if (is_final_chunk) {
+    upload_hash
+  } else {
+    NULL
+  }
+
+  gcs_session_request(session_url, token) |>
+    httr2::req_headers(
+      `Content-Range` = content_range,
+      `X-Goog-Hash` = final_hash
+    ) |>
+    httr2::req_body_raw(chunk) |>
+    httr2::req_perform()
+}
+
+query_gcs_upload_status <- function(session_url, total_size, token) {
+  total_text <- format(total_size, scientific = FALSE)
+  status_range <- paste0("bytes */", total_text)
+  empty_body <- raw()
+
+  gcs_session_request(session_url, token) |>
+    httr2::req_headers(`Content-Range` = status_range) |>
+    httr2::req_body_raw(empty_body) |>
+    httr2::req_perform()
+}
+
+# Requests to a session URL: PUT, no redirects, and status 308 ("Resume
+# Incomplete") and transient errors returned to the caller instead of raised.
+gcs_session_request <- function(session_url, token) {
+  access_token <- gcs_access_token(token)
+
+  httr2::request(session_url) |>
+    httr2::req_method("PUT") |>
+    httr2::req_auth_bearer_token(access_token) |>
+    httr2::req_options(followlocation = FALSE) |>
+    httr2::req_error(
+      is_error = function(resp) {
+        status <- httr2::resp_status(resp)
+        status >= 400 && !gcs_is_transient(resp)
+      },
+      body = gcs_error_body
+    )
+}
+
+#' Read a chunk or status response
+#'
+#' Status 200 or 201 completes the upload. Status 308 reports the stored
+#' bytes in its `Range` header, such as `bytes=0-524287`; without a `Range`
+#' header GCS holds no bytes.
+#'
+#' @return A list with `complete`, `resource`, and `next_byte`.
+#' @noRd
+read_gcs_chunk_response <- function(resp, fallback_next_byte) {
+  status <- httr2::resp_status(resp)
+  complete_statuses <- c(
+    200,
+    201
+  )
+
+  if (status %in% complete_statuses) {
+    return(list(
+      complete = TRUE,
+      resource = httr2::resp_body_json(resp),
+      next_byte = NA_real_
+    ))
+  }
+
+  if (status == 308) {
+    range_header <- httr2::resp_header(resp, "range")
+    stored_end <- if (is.null(range_header)) {
+      NULL
+    } else {
+      stringr::str_match(range_header, "^bytes=0-([0-9]+)$")[, 2]
+    }
+
+    if (!is.null(stored_end) && is.na(stored_end)) {
+      cli::cli_abort(
+        "GCS returned a {.field Range} header that the upload cannot read: {.val {range_header}}."
+      )
+    }
+
+    next_byte <- if (is.null(stored_end)) {
+      0
+    } else {
+      as.numeric(stored_end) + 1
+    }
+
+    return(list(
+      complete = FALSE,
+      resource = NULL,
+      next_byte = next_byte
+    ))
+  }
+
+  list(
+    complete = FALSE,
+    resource = NULL,
+    next_byte = fallback_next_byte
+  )
 }
 
 #' Download a Google Cloud Storage object as raw bytes
@@ -706,15 +1088,23 @@ gcs_write_parquet <- function(
   object,
   meta = FALSE,
   overwrite = TRUE,
+  upload_type = c(
+    "auto",
+    "media",
+    "resumable"
+  ),
   token = gcs_token(),
   ...
 ) {
+  upload_type <- rlang::arg_match(upload_type)
+
   metadata_list <- parquet_raw(data, ...) |>
     gcs_upload_raw(
       bucket = bucket,
       object = object,
       content_type = "application/vnd.apache.parquet",
       overwrite = overwrite,
+      upload_type = upload_type,
       token = token
     )
 
@@ -884,14 +1274,22 @@ gcs_write_csv <- function(
   object,
   meta = FALSE,
   overwrite = TRUE,
+  upload_type = c(
+    "auto",
+    "media",
+    "resumable"
+  ),
   token = gcs_token()
 ) {
+  upload_type <- rlang::arg_match(upload_type)
+
   metadata_list <- arrow_to_raw(arrow::write_csv_arrow, data) |>
     gcs_upload_raw(
       bucket = bucket,
       object = object,
       content_type = "text/csv",
       overwrite = overwrite,
+      upload_type = upload_type,
       token = token
     )
 

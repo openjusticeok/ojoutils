@@ -10,6 +10,7 @@ gcs_write_parquet(
   object,
   meta = FALSE,
   overwrite = TRUE,
+  upload_type = c("auto", "media", "resumable"),
   token = gcs_token(),
   ...
 )
@@ -27,6 +28,8 @@ return the GCS path invisibly.}
 
 \item{overwrite}{Logical. If \code{FALSE}, stop when the object already exists.}
 
+\item{upload_type}{\code{"auto"}, \code{"media"}, or \code{"resumable"}.}
+
 \item{token}{A token from \code{\link[=gcs_token]{gcs_token()}} or an access token string.}
 
 \item{...}{Additional arguments passed to \code{\link[arrow:write_parquet]{arrow::write_parquet()}}.}
@@ -40,23 +43,37 @@ Serializes a data frame to Parquet in memory and uploads it to one GCS
 object. No temporary file is written.
 }
 \details{
-The request makes up to 5 attempts when GCS returns status 408, 429, 500,
-502, 503, or 504, or when the connection drops or times out. These are the
+\code{upload_type} selects the upload method:
+\itemize{
+\item \code{"media"} sends the whole object in one request.
+\item \code{"resumable"} starts an upload session and sends the object in chunks of
+\code{chunk_size} bytes. When a chunk fails with status 408, 429, 500, 502,
+503, or 504, or with a connection error, the function waits a random 1
+to 2, 1 to 4, 1 to 8, ... seconds (at most 60), asks GCS how many bytes
+it already holds, and resumes from there, up to \code{max_tries} times per chunk.
+\item \code{"auto"} (the default) uses a resumable upload when \code{raw} is larger than
+\code{resumable_threshold} bytes, and a media upload otherwise.
+}
+
+A media upload makes up to \code{max_tries} attempts on the same statuses, and
+when the connection drops or times out. These are the
 transient errors in Google's
 \href{https://cloud.google.com/storage/docs/retry-strategy}{retry strategy}.
 Any other error status stops with the message that GCS returned.
 
-The request sends the MD5 hash of \code{raw} in the \code{X-Goog-Hash} header, as
+The upload sends the MD5 hash of \code{raw} in the \code{X-Goog-Hash} header, as
 Google's \href{https://cloud.google.com/storage/docs/data-validation}{data validation}
-guidance describes. When the bytes that GCS receives do not match it, GCS
-answers 400 and stores nothing, and the function stops instead of retrying.
+guidance describes: with the one request of a media upload, and with the
+final chunk of a resumable upload. When the bytes that GCS receives do not
+match it, GCS answers 400 and stores nothing, and the function stops
+instead of retrying.
 
 If \code{overwrite = FALSE}, the request sends \code{ifGenerationMatch=0}. GCS then
 refuses the upload with status 412 when the object already exists, and the
 function stops.
 
-A single media upload holds the whole object in memory. GCS accepts media
-uploads up to 5 TiB, but large objects need memory equal to their size.
+Both methods hold the whole object in memory. A resumable upload limits how
+much is resent after a failure; it does not reduce memory use.
 }
 \examples{
 \dontrun{

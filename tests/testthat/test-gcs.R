@@ -691,3 +691,326 @@ test_that("tar_gcs_csv builds a namespaced write command", {
 
   expect_match(command, "ojoutils::gcs_write_csv\\(x")
 })
+
+# A fake resumable session that stores bytes like GCS does. `fail_at` lists
+# chunk requests (by number) that return 503 before storing anything, and
+# `partial` stores only this many bytes of each chunk when set.
+fake_resumable_session <- function(recorder, total_size, fail_at = integer(), partial = NULL) {
+  recorder$requests <- list()
+  recorder$stored <- raw()
+  recorder$chunk_number <- 0
+  session_headers_list <- list(
+    Location = "https://session.example/upload/1"
+  )
+
+  function(req) {
+    recorder$requests <- c(
+      recorder$requests,
+      list(
+        req
+      )
+    )
+
+    if (grepl("uploadType=resumable", req$url)) {
+      session_resp <- httr2::response(status_code = 200, headers = session_headers_list)
+      return(session_resp)
+    }
+
+    if (grepl("uploadType=media", req$url)) {
+      media_resp <- upload_response(req)
+      return(media_resp)
+    }
+
+    respond_to_session_chunk(recorder, req, total_size, fail_at, partial)
+  }
+}
+
+respond_to_session_chunk <- function(recorder, req, total_size, fail_at, partial) {
+  headers_list <- httr2::req_get_headers(req, redacted = "reveal")
+  is_status_query <- startsWith(headers_list[["Content-Range"]], "bytes */")
+
+  if (!is_status_query) {
+    recorder$chunk_number <- recorder$chunk_number + 1
+
+    if (recorder$chunk_number %in% fail_at) {
+      failed_resp <- httr2::response(status_code = 503)
+      return(failed_resp)
+    }
+
+    body <- req$body$data
+    body_size <- length(body)
+    keep_count <- if (is.null(partial)) {
+      body_size
+    } else {
+      min(partial, body_size)
+    }
+    recorder$stored <- c(
+      recorder$stored,
+      body[seq_len(keep_count)]
+    )
+  }
+
+  stored_count <- length(recorder$stored)
+
+  if (stored_count >= total_size) {
+    final_resp <- upload_response(req)
+    return(final_resp)
+  }
+
+  range_headers_list <- if (stored_count == 0) {
+    list()
+  } else {
+    list(
+      Range = paste0("bytes=0-", stored_count - 1)
+    )
+  }
+
+  httr2::response(status_code = 308, headers = range_headers_list)
+}
+
+repeat_bytes <- function(values, size) {
+  rep_len(values, size) |>
+    as.raw()
+}
+
+test_that("a resumable upload sends 256 KiB-aligned chunks and returns the object", {
+  recorder <- new.env()
+  chunk_size <- 256 * 1024
+  body <- repeat_bytes(0:255, chunk_size * 2 + 1000)
+  body_size <- length(body)
+  mock <- fake_resumable_session(recorder, body_size)
+
+  metadata_list <- httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(body, "b", "big.bin", upload_type = "resumable", chunk_size = chunk_size, token = "t")
+  )
+
+  content_ranges <- recorder$requests[-1] |>
+    purrr::map_chr(function(req) httr2::req_get_headers(req, redacted = "reveal")[["Content-Range"]])
+  expected_ranges <- c(
+    "bytes 0-262143/525288",
+    "bytes 262144-524287/525288",
+    "bytes 524288-525287/525288"
+  )
+
+  hash_header_list <- recorder$requests[-1] |>
+    purrr::map(function(req) {
+      httr2::req_get_headers(req, redacted = "reveal")[["X-Goog-Hash"]]
+    })
+  body_hash <- openssl::md5(body) |>
+    openssl::base64_encode()
+  expected_header <- paste0("md5=", body_hash)
+
+  expect_match(recorder$requests[[1]]$url, "uploadType=resumable")
+  expect_equal(content_ranges, expected_ranges)
+  # Only the final chunk carries the MD5 hash of the whole object.
+  expect_null(hash_header_list[[1]])
+  expect_null(hash_header_list[[2]])
+  expect_equal(hash_header_list[[3]], expected_header)
+  expect_identical(recorder$stored, body)
+  expect_equal(metadata_list$path, "gs://b/big.bin")
+})
+
+test_that("a resumable upload resumes after a transient chunk failure", {
+  local_mocked_bindings(gcs_sleep = function(seconds) NULL)
+  recorder <- new.env()
+  chunk_size <- 256 * 1024
+  body <- repeat_bytes(1:200, chunk_size * 2)
+  body_size <- length(body)
+  mock <- fake_resumable_session(recorder, body_size, fail_at = 2)
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(body, "b", "o", upload_type = "resumable", chunk_size = chunk_size, token = "t")
+  )
+
+  expect_identical(recorder$stored, body)
+})
+
+test_that("a resumable upload resends the bytes GCS did not store", {
+  recorder <- new.env()
+  chunk_size <- 256 * 1024
+  body <- repeat_bytes(7:99, chunk_size * 2)
+  body_size <- length(body)
+  mock <- fake_resumable_session(recorder, body_size, partial = 100000)
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(body, "b", "o", upload_type = "resumable", chunk_size = chunk_size, token = "t")
+  )
+
+  expect_identical(recorder$stored, body)
+})
+
+test_that("a resumable upload waits a random, growing time before each retry and stops after max_tries", {
+  recorder <- new.env()
+  recorder$waits <- numeric()
+  local_mocked_bindings(
+    gcs_sleep = function(seconds) {
+      recorder$waits <- c(
+        recorder$waits,
+        seconds
+      )
+    }
+  )
+  chunk_size <- 256 * 1024
+  body <- repeat_bytes(1:10, chunk_size)
+  body_size <- length(body)
+  mock <- fake_resumable_session(recorder, body_size, fail_at = 1:10)
+  withr::local_seed(20261210)
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(body, "b", "o", upload_type = "resumable", chunk_size = chunk_size, max_tries = 3, token = "t")
+  ) |>
+    expect_error("failed 3 times at byte 0")
+  # 3 attempts wait twice: 1 to 2 seconds, then 1 to 4 seconds.
+  expect_length(recorder$waits, 2)
+  expect_true(recorder$waits[[1]] >= 1 && recorder$waits[[1]] <= 2)
+  expect_true(recorder$waits[[2]] >= 1 && recorder$waits[[2]] <= 4)
+})
+
+test_that("the chunk backoff draws from 1 to 2^attempt seconds and never waits more than 60", {
+  withr::local_seed(20261210)
+  attempts <- rep(1:8, each = 50)
+  ceilings <- pmin(2^attempts, 60)
+
+  waits <- attempts |>
+    purrr::map_dbl(gcs_backoff_seconds)
+  third_attempt_waits <- waits[attempts == 3]
+
+  all(waits >= 1) |>
+    expect_true()
+  all(waits <= ceilings) |>
+    expect_true()
+  max(waits) |>
+    expect_lte(60)
+  # Jitter: the 50 waits after the third attempt are not all the same.
+  unique(third_attempt_waits) |>
+    length() |>
+    expect_gt(1)
+})
+
+test_that("a resumable upload retries when a status check loses its connection", {
+  local_mocked_bindings(gcs_sleep = function(seconds) NULL)
+  recorder <- new.env()
+  recorder$status_checks <- 0
+  chunk_size <- 256 * 1024
+  body <- repeat_bytes(1:50, chunk_size)
+  session_mock <- fake_resumable_session(recorder, length(body), fail_at = 1)
+  mock <- function(req) {
+    headers_list <- httr2::req_get_headers(req, redacted = "reveal")
+    content_range <- headers_list[["Content-Range"]]
+    is_status_check <- !is.null(content_range) &&
+      startsWith(content_range, "bytes */")
+
+    if (is_status_check && recorder$status_checks == 0) {
+      recorder$status_checks <- 1
+      rlang::abort("Connection reset", class = "httr2_failure")
+    }
+
+    session_mock(req)
+  }
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(
+      body,
+      "b",
+      "o",
+      upload_type = "resumable",
+      chunk_size = chunk_size,
+      token = "t"
+    )
+  )
+
+  expect_identical(recorder$stored, body)
+})
+
+test_that("a resumable upload of an empty object finishes with one request", {
+  recorder <- new.env()
+  empty_bytes <- raw()
+  mock <- fake_resumable_session(recorder, 0)
+
+  metadata_list <- httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(empty_bytes, "b", "empty.txt", upload_type = "resumable", token = "t")
+  )
+
+  final_headers <- recorder$requests[[2]] |>
+    httr2::req_get_headers(redacted = "reveal")
+
+  expect_length(recorder$requests, 2)
+  # The MD5 hash of zero bytes.
+  expect_equal(final_headers$`X-Goog-Hash`, "md5=1B2M2Y8AsgTpgAmY7PhCfg==")
+  expect_equal(metadata_list$path, "gs://b/empty.txt")
+})
+
+test_that("a resumable upload that GCS rejects for its MD5 hash at the final chunk stops", {
+  recorder <- new.env()
+  body <- charToRaw("hello")
+  session_headers_list <- list(
+    Location = "https://session.example/upload/1"
+  )
+  mock <- recording_mock(
+    recorder,
+    function(req) {
+      if (grepl("uploadType=resumable", req$url, fixed = TRUE)) {
+        session_resp <- httr2::response(
+          status_code = 200,
+          headers = session_headers_list
+        )
+        return(session_resp)
+      }
+
+      httr2::response_json(
+        status_code = 400,
+        body = list(
+          error = list(
+            message = "Provided MD5 hash doesn't match calculated MD5 hash."
+          )
+        )
+      )
+    }
+  )
+
+  httr2::with_mocked_responses(
+    mock,
+    gcs_upload_raw(body, "b", "o", upload_type = "resumable", token = "t")
+  ) |>
+    expect_error("do not match their MD5 hash")
+  expect_length(recorder$requests, 2)
+})
+
+test_that("auto uploads use a resumable session only above the threshold", {
+  recorder <- new.env()
+  small_body <- as.raw(1:10)
+  small_size <- length(small_body)
+  large_body <- repeat_bytes(1:10, 300 * 1024)
+  large_size <- length(large_body)
+  small_mock <- fake_resumable_session(recorder, small_size)
+
+  httr2::with_mocked_responses(
+    small_mock,
+    gcs_upload_raw(small_body, "b", "o", resumable_threshold = 100, token = "t")
+  )
+  small_first_url <- recorder$requests[[1]]$url
+  large_mock <- fake_resumable_session(recorder, large_size)
+
+  httr2::with_mocked_responses(
+    large_mock,
+    gcs_upload_raw(large_body, "b", "o", resumable_threshold = 100, chunk_size = 256 * 1024, token = "t")
+  )
+  large_first_url <- recorder$requests[[1]]$url
+
+  expect_match(small_first_url, "uploadType=media")
+  expect_match(large_first_url, "uploadType=resumable")
+  expect_identical(recorder$stored, large_body)
+})
+
+test_that("chunk_size must be a multiple of 256 KiB", {
+  body <- as.raw(1:10)
+
+  gcs_upload_raw(body, "b", "o", chunk_size = 1000, token = "t") |>
+    expect_error("multiple of 262,144")
+})

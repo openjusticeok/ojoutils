@@ -10,6 +10,7 @@ gcs_write_csv(
   object,
   meta = FALSE,
   overwrite = TRUE,
+  upload_type = c("auto", "media", "resumable"),
   token = gcs_token()
 )
 }
@@ -25,6 +26,8 @@ the bucket (e.g., "folder/subfolder/filename.csv").}
 (default), returns the GCS path invisibly.}
 
 \item{overwrite}{Logical. If \code{FALSE}, stop when the object already exists.}
+
+\item{upload_type}{\code{"auto"}, \code{"media"}, or \code{"resumable"}.}
 
 \item{token}{A token from \code{\link[=gcs_token]{gcs_token()}} or an access token string.}
 }

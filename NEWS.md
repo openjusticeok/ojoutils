@@ -15,6 +15,7 @@
 - `gcs_read_excel()` reads an Excel worksheet from GCS. It downloads the workbook into memory and reads it with `fastexcel::read_excel()`, so no file touches disk. Pass `sheet` and other `fastexcel::read_excel()` arguments through `...`. fastexcel is in Suggests, and the `Remotes` field points at `anthonyokc/fastexcel`, so `pak` and `remotes` install it from GitHub.
 - `tar_gcs_parquet()` creates a target that writes Parquet to GCS and stores the object metadata.
 - `gcs_upload_raw()`, `gcs_write_csv()`, and `gcs_write_parquet()` accept `overwrite = FALSE`, which stops instead of replacing an existing object.
+- `gcs_upload_raw()`, `gcs_write_csv()`, and `gcs_write_parquet()` accept `upload_type`. `"auto"` (the default) uses a resumable upload above 5 MiB, which sends 8 MiB chunks. After a failed chunk, it waits a random 1 to 2, 1 to 4, 1 to 8, ... seconds (at most 60), as Google's retry strategy recommends, and resumes from the bytes GCS already holds. `max_tries` (default 5) limits the attempts per chunk. The final chunk sends the MD5 hash of the whole object in `X-Goog-Hash`.
 
 ## Deprecations
 

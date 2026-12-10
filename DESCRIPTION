@@ -33,6 +33,7 @@ Imports:
     readr,
     renv,
     rlang,
+    stats,
     stringr,
     targets,
     tidyr,

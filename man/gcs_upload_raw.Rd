@@ -10,6 +10,10 @@ gcs_upload_raw(
   object,
   content_type = "application/octet-stream",
   overwrite = TRUE,
+  upload_type = c("auto", "media", "resumable"),
+  resumable_threshold = 5 * 1024^2,
+  chunk_size = 8 * 1024^2,
+  max_tries = 5,
   token = gcs_token()
 )
 }
@@ -26,6 +30,16 @@ the object.}
 
 \item{overwrite}{Logical. If \code{FALSE}, stop when the object already exists.}
 
+\item{upload_type}{\code{"auto"}, \code{"media"}, or \code{"resumable"}.}
+
+\item{resumable_threshold}{Number of bytes above which \code{"auto"} uses a
+resumable upload. Defaults to 5 MiB.}
+
+\item{chunk_size}{Number of bytes per resumable chunk. Must be a positive
+multiple of 256 KiB (262,144 bytes), as GCS requires. Defaults to 8 MiB.}
+
+\item{max_tries}{Number of attempts per request or chunk.}
+
 \item{token}{A token from \code{\link[=gcs_token]{gcs_token()}} or an access token string.}
 }
 \value{
@@ -33,31 +47,50 @@ A list with the \code{path}, \code{md5_hash}, \code{generation}, \code{size}, an
 \code{updated} values that GCS returned for the new object.
 }
 \description{
-Uploads a raw vector to one GCS object with a single media upload request.
+Uploads a raw vector to one GCS object, with a single media upload request
+or a resumable upload.
 }
 \details{
-The request makes up to 5 attempts when GCS returns status 408, 429, 500,
-502, 503, or 504, or when the connection drops or times out. These are the
+\code{upload_type} selects the upload method:
+\itemize{
+\item \code{"media"} sends the whole object in one request.
+\item \code{"resumable"} starts an upload session and sends the object in chunks of
+\code{chunk_size} bytes. When a chunk fails with status 408, 429, 500, 502,
+503, or 504, or with a connection error, the function waits a random 1
+to 2, 1 to 4, 1 to 8, ... seconds (at most 60), asks GCS how many bytes
+it already holds, and resumes from there, up to \code{max_tries} times per chunk.
+\item \code{"auto"} (the default) uses a resumable upload when \code{raw} is larger than
+\code{resumable_threshold} bytes, and a media upload otherwise.
+}
+
+A media upload makes up to \code{max_tries} attempts on the same statuses, and
+when the connection drops or times out. These are the
 transient errors in Google's
 \href{https://cloud.google.com/storage/docs/retry-strategy}{retry strategy}.
 Any other error status stops with the message that GCS returned.
 
-The request sends the MD5 hash of \code{raw} in the \code{X-Goog-Hash} header, as
+The upload sends the MD5 hash of \code{raw} in the \code{X-Goog-Hash} header, as
 Google's \href{https://cloud.google.com/storage/docs/data-validation}{data validation}
-guidance describes. When the bytes that GCS receives do not match it, GCS
-answers 400 and stores nothing, and the function stops instead of retrying.
+guidance describes: with the one request of a media upload, and with the
+final chunk of a resumable upload. When the bytes that GCS receives do not
+match it, GCS answers 400 and stores nothing, and the function stops
+instead of retrying.
 
 If \code{overwrite = FALSE}, the request sends \code{ifGenerationMatch=0}. GCS then
 refuses the upload with status 412 when the object already exists, and the
 function stops.
 
-A single media upload holds the whole object in memory. GCS accepts media
-uploads up to 5 TiB, but large objects need memory equal to their size.
+Both methods hold the whole object in memory. A resumable upload limits how
+much is resent after a failure; it does not reduce memory use.
 }
 \examples{
 \dontrun{
 charToRaw("hello") |>
   gcs_upload_raw("my-project-data", "notes/hello.txt", "text/plain")
+
+# Force a resumable upload for an unreliable connection
+parquet_raw(mtcars) |>
+  gcs_upload_raw("my-project-data", "output/mtcars.parquet", upload_type = "resumable")
 }
 
 }
