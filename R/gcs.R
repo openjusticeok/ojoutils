@@ -73,8 +73,16 @@ gcs_auth_bucket <- function(bucket) {
 #'
 #' @details
 #' Only a gargle that includes <https://github.com/r-lib/gargle/pull/311> reads
-#' an impersonated ADC file. The opi Nix shell installs one. With another
+#' an impersonated ADC file. The opi Nix shell installs one. Outside it, install
+#' the fork that carries that change with
+#' `renv::install("anthonyokc/gargle@impersonated-adc")`
+#' (<https://github.com/anthonyokc/gargle/tree/impersonated-adc>). With another
 #' gargle, the function stops and says so.
+#'
+#' When neither `GOOGLE_APPLICATION_CREDENTIALS` nor `CLOUDSDK_CONFIG` is set and
+#' no token can be fetched, the error also says that R read the default gcloud
+#' folder: a project that sets `CLOUDSDK_CONFIG` in `.env` loads it through
+#' direnv only when R starts in the project folder.
 #'
 #' When `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` names a service account but
 #' the ADC file holds your own login, R runs with all of your access, so the
@@ -127,19 +135,18 @@ gcs_token <- function(scopes = cloud_platform_scope) {
 
   if (is.null(token)) {
     hint <- if (!is.na(account)) {
-      c(
-        "i" = "The file impersonates a service account, and this gargle cannot read it.",
-        "i" = "Use a gargle that includes {.url https://github.com/r-lib/gargle/pull/311}; the opi Nix shell installs one."
-      )
+      impersonated_adc_hint()
     } else {
       # With CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT set, the hint names the
       # full impersonation command first, and it says that gcloud auth login
       # --update-adc does not act as the service account.
       adc_login_hint()
     }
+    folder_hint <- default_gcloud_hint()
     cli::cli_abort(c(
       "Could not fetch a Google Cloud Storage token from {.file {path}}.",
-      hint
+      hint,
+      folder_hint
     ))
   }
 

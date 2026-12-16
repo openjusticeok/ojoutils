@@ -32,8 +32,16 @@ to you and has all of your access.
 }
 \details{
 Only a gargle that includes \url{https://github.com/r-lib/gargle/pull/311} reads
-an impersonated ADC file. The opi Nix shell installs one. With another
+an impersonated ADC file. The opi Nix shell installs one. Outside it, install
+the fork that carries that change with
+\code{renv::install("anthonyokc/gargle@impersonated-adc")}
+(\url{https://github.com/anthonyokc/gargle/tree/impersonated-adc}). With another
 gargle, the function stops and says so.
+
+When neither \code{GOOGLE_APPLICATION_CREDENTIALS} nor \code{CLOUDSDK_CONFIG} is set and
+no token can be fetched, the error also says that R read the default gcloud
+folder: a project that sets \code{CLOUDSDK_CONFIG} in \code{.env} loads it through
+direnv only when R starts in the project folder.
 
 When \code{CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT} names a service account but
 the ADC file holds your own login, R runs with all of your access, so the

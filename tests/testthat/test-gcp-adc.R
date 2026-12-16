@@ -2,6 +2,9 @@ service_account <- "developer@example-project-1234.iam.gserviceaccount.com"
 
 # Writes an ADC file of `type` and points GOOGLE_APPLICATION_CREDENTIALS at it
 # for the calling test only.
+# The call that installs the gargle fork, as gcs_token() prints it.
+install_call <- 'renv::install("anthonyokc/gargle@impersonated-adc")'
+
 local_adc_file <- function(
   type,
   account = service_account,
@@ -158,7 +161,48 @@ test_that("gcs_token() names the gargle it needs when gargle cannot read an impe
   local_impersonation(NA)
   local_gargle(new.env(), app_default = NULL)
 
-  expect_error(gcs_token(), "this gargle cannot read it")
+  withr::local_options(cli.width = 1000)
+  error_text <- gcs_token() |>
+    expect_error() |>
+    conditionMessage()
+
+  expect_match(error_text, "cannot read it", fixed = TRUE)
+  expect_match(error_text, "opi Nix shell", fixed = TRUE)
+  expect_match(error_text, install_call, fixed = TRUE)
+})
+
+test_that("impersonated_adc_hint() names a gargle older than the fork", {
+  old_hint <- impersonated_adc_hint("1.7.0")
+  fork_hint <- impersonated_adc_hint("1.7.0.9000")
+
+  expect_match(old_hint[[1]], "gargle 1.7.0 cannot read it", fixed = TRUE)
+  expect_match(fork_hint[[1]], "this gargle cannot read it", fixed = TRUE)
+  expect_match(fork_hint[[4]], install_call, fixed = TRUE)
+  expect_match(fork_hint[[4]], "tree/impersonated-adc", fixed = TRUE)
+})
+
+test_that("gcs_token() says when R read the default gcloud folder", {
+  withr::local_options(cli.width = 1000)
+  local_impersonation(NA)
+  seen <- new.env()
+  local_gargle(seen, app_default = NULL)
+  # The test never reads the developer's own ADC file.
+  absent_adc_path <- tempfile()
+  local_mocked_bindings(adc_file_path = function() absent_adc_path)
+  folder_text <- "R read the default gcloud folder"
+
+  withr::local_envvar(GOOGLE_APPLICATION_CREDENTIALS = NA, CLOUDSDK_CONFIG = NA)
+  default_text <- gcs_token() |>
+    expect_error() |>
+    conditionMessage()
+  project_config <- tempfile()
+  withr::local_envvar(CLOUDSDK_CONFIG = project_config)
+  project_text <- gcs_token() |>
+    expect_error() |>
+    conditionMessage()
+
+  expect_match(default_text, folder_text, fixed = TRUE)
+  expect_no_match(project_text, folder_text, fixed = TRUE)
 })
 
 test_that("gcs_token() uses the attached service account when there is no ADC file", {

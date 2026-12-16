@@ -5,7 +5,8 @@
 # --impersonate-service-account=<sa>` makes that file act as the repository's
 # service account. Only a gargle that includes
 # https://github.com/r-lib/gargle/pull/311 reads such a file; the opi Nix shell
-# installs one.
+# installs one, and `renv::install("anthonyokc/gargle@impersonated-adc")`
+# installs the same fork elsewhere.
 
 cloud_platform_scope <- "https://www.googleapis.com/auth/cloud-platform"
 impersonation_env_var <- "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT"
@@ -130,5 +131,60 @@ adc_login_hint <- function() {
     "i" = "Run {.code gcloud auth application-default login} in the repository.",
     "i" = "To use the repository's service account, add {.code --impersonate-service-account=<sa>}.",
     "i" = update_adc_note
+  )
+}
+
+# The fork of gargle that carries r-lib/gargle#311, and its version. The opi
+# Nix shell builds the same commit.
+gargle_fork_branch <- "anthonyokc/gargle@impersonated-adc"
+gargle_fork_url <- "https://github.com/anthonyokc/gargle/tree/impersonated-adc"
+gargle_fork_version <- "1.7.0.9000"
+
+# The steps that gcs_token() shows when gargle returns no token for an ADC
+# file that impersonates a service account. Below the fork's version, the
+# first line names the installed gargle.
+impersonated_adc_hint <- function(
+  gargle_version = getNamespaceVersion("gargle")
+) {
+  is_old_gargle <- package_version(gargle_version) < gargle_fork_version
+  reader_text <- if (is_old_gargle) {
+    paste("gargle", gargle_version)
+  } else {
+    "this gargle"
+  }
+  install_step <- paste0(
+    "Or run {.code renv::install(\"",
+    gargle_fork_branch,
+    "\")} and restart R ({.url ",
+    gargle_fork_url,
+    "})."
+  )
+
+  c(
+    "i" = paste0(
+      "The file impersonates a service account, and ",
+      reader_text,
+      " cannot read it."
+    ),
+    "i" = "Use a gargle that includes {.url https://github.com/r-lib/gargle/pull/311}:",
+    "*" = "Start R in the opi Nix shell, which installs one.",
+    "*" = install_step
+  )
+}
+
+# A hint for an R session that read the default gcloud folder. A project that
+# sets CLOUDSDK_CONFIG in .env loads it through direnv, which runs only in the
+# project folder.
+default_gcloud_hint <- function() {
+  credentials_path <- Sys.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+  config_path <- Sys.getenv("CLOUDSDK_CONFIG")
+
+  if (nzchar(credentials_path) || nzchar(config_path)) {
+    no_hint <- character()
+    return(no_hint)
+  }
+
+  c(
+    "i" = "R read the default gcloud folder. If the project's {.file .env} sets {.envvar CLOUDSDK_CONFIG}, start R from the project folder so direnv loads it."
   )
 }
