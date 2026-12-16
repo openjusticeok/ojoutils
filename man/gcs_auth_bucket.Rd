@@ -2,7 +2,7 @@
 % Please edit documentation in R/gcs.R
 \name{gcs_auth_bucket}
 \alias{gcs_auth_bucket}
-\title{Authenticate with Google Cloud Storage}
+\title{Authenticate with Google Cloud Storage (deprecated)}
 \usage{
 gcs_auth_bucket(bucket)
 }
@@ -14,26 +14,29 @@ global bucket for subsequent operations.}
 The bucket name (invisibly).
 }
 \description{
-Authenticates with Google Cloud Storage (GCS) using the gargle package for
-OAuth2 token fetching, then sets the specified bucket as the global bucket
-for subsequent GCS operations.
+\code{gcs_auth_bucket()} is deprecated. The ojoutils GCS helpers sign in on each
+call with \code{\link[=gcs_token]{gcs_token()}}, so they no longer need it. To sign in
+googleCloudStorageR directly, call
+\code{googleCloudStorageR::gcs_auth(token = gcs_token())} and
+\code{\link[googleCloudStorageR:gcs_global_bucket]{googleCloudStorageR::gcs_global_bucket()}}.
 }
 \details{
-This function uses \code{gargle::token_fetch()} to obtain an OAuth2 token with
-cloud-platform scope, then authenticates with \code{googleCloudStorageR}. It sets
-the global bucket so that subsequent GCS operations don't need to specify
-the bucket parameter repeatedly.
+The function still works, and it warns that it is deprecated. It fetches a
+token with cloud-platform scope through \code{\link[=gcs_token]{gcs_token()}}, authenticates
+\code{googleCloudStorageR} with it, and sets the global bucket so that later
+\code{googleCloudStorageR} operations don't need the bucket parameter. The token
+belongs to the account in the Application Default Credentials file.
 
-The function returns the bucket name invisibly, making it suitable for use
-in pipelines where you want to authenticate and continue processing.
+The \verb{gcs_read_*()}, \verb{gcs_write_*()}, \code{gcs_list_objects()},
+\code{gcs_open_dataset()}, and transfer helpers in this package do not use this
+global state. They fetch their own token with \code{\link[=gcs_token]{gcs_token()}} or use the
+\code{token} argument.
 }
 \examples{
 \dontrun{
-# Authenticate and set a specific bucket as global
-gcs_auth_bucket("my-project-data")
-
-# Can be used in a pipeline
-"my-project-data" |> gcs_auth_bucket()
+# Instead of gcs_auth_bucket("my-project-data"):
+googleCloudStorageR::gcs_auth(token = gcs_token())
+googleCloudStorageR::gcs_global_bucket("my-project-data")
 }
 
 }

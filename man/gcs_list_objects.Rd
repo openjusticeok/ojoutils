@@ -4,24 +4,28 @@
 \alias{gcs_list_objects}
 \title{List objects in a Google Cloud Storage bucket}
 \usage{
-gcs_list_objects(bucket, prefix = NULL)
+gcs_list_objects(bucket, prefix = NULL, token = gcs_token())
 }
 \arguments{
 \item{bucket}{Character string. The name of the GCS bucket to list objects from.}
 
 \item{prefix}{Character string (optional). A prefix to filter objects. Only
 objects whose names begin with this prefix will be returned.}
+
+\item{token}{A token from \code{\link[=gcs_token]{gcs_token()}} or an access token string.}
 }
 \value{
-A character vector of object names in the bucket.
+A character vector of object names in the bucket. The vector is
+empty when no object matches.
 }
 \description{
 Lists all object names in a GCS bucket, optionally filtered by a prefix.
 Returns a character vector of object names.
 }
 \details{
-This function wraps \code{googleCloudStorageR::gcs_list_objects()} and extracts
-just the object names as a character vector using dplyr::pull().
+The function requests up to 1,000 names per page and follows
+\code{nextPageToken} until GCS returns no further page, so the result includes
+every matching object.
 
 The prefix parameter can be used to filter results to objects within a
 specific "folder" or matching a specific pattern. Note that GCS uses a
@@ -34,12 +38,6 @@ all_objects <- gcs_list_objects("my-project-data")
 
 # List objects in a specific "folder"
 csv_files <- gcs_list_objects("my-project-data", prefix = "raw/")
-
-# List objects with a specific prefix
-sales_files <- gcs_list_objects("my-project-data", prefix = "sales_2024")
 }
 
-}
-\seealso{
-\code{\link[googleCloudStorageR:gcs_list_objects]{googleCloudStorageR::gcs_list_objects()}} for full object details
 }

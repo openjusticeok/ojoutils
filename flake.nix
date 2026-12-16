@@ -32,6 +32,22 @@
                         ARROW_USE_PKG_CONFIG = "true";
                       };
                     });
+                    # gargle with impersonated ADC files. CRAN gargle 1.7.0 skips
+                    # ADC files of type impersonated_service_account
+                    # (r-lib/gargle#266). This builds r-lib/gargle#311, rebased
+                    # onto gargle main, from a fork. Keep this in sync with
+                    # flakes/overlays/r-public.nix, so a shell holds one gargle.
+                    # Remove both when a CRAN release of gargle includes #311.
+                    gargle = prev.rPackages.gargle.overrideAttrs (old: {
+                      name = "r-gargle-1.7.0.9000";
+                      version = "1.7.0.9000";
+                      src = prev.fetchFromGitHub {
+                        owner = "anthonyokc";
+                        repo = "gargle";
+                        rev = "2b1ce83eab81dbfde4133f1a0be1c5c3fb903ac9";
+                        hash = "sha256-O+Oak6ErQXGXpHdTBsdQ5mUBPIwsYMh6+8KjPX6XAh8=";
+                      };
+                    });
                   };
                 };
               })
@@ -43,6 +59,7 @@
             arrow
             cli
             dbplyr
+            digest
             dplyr
             fs
             gargle
@@ -50,10 +67,14 @@
             gh
             glue
             googleCloudStorageR
+            httr2
             janitor
+            lifecycle
             lubridate
             nanoarrow
+            openssl
             processx
+            purrr
             quarto
             readr
             renv

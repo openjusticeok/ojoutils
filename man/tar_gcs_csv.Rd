@@ -28,12 +28,9 @@ Storage as a CSV file. This is a convenience wrapper around targets::tar_target(
 specifically designed for GCS CSV outputs.
 }
 \details{
-This function creates a targets target that:
-\enumerate{
-\item Authenticates with GCS using \code{gcs_auth_bucket()}
-\item Writes the data to GCS using \code{gcs_write_csv()} with metadata enabled
-\item Returns the metadata as the target value
-}
+The target command calls \code{ojoutils::gcs_write_csv()} with \code{meta = TRUE} and
+returns the metadata list as the target value. The command names the
+package explicitly, so the pipeline does not need to attach ojoutils.
 
 The target is created with format = "qs" for efficient serialization of
 the metadata list.
@@ -45,29 +42,15 @@ allowing you to reference upstream targets or other R objects.
 \dontrun{
 # In your _targets.R file:
 library(targets)
-library(ojoutils)
 
-tar_plan(
-  # Process some data
-  tar_target(raw_data, read_csv("input.csv")),
+list(
   tar_target(clean_data, clean_my_data(raw_data)),
-
-  # Write to GCS as a target
-  tar_gcs_csv(
+  ojoutils::tar_gcs_csv(
     gcs_output,
     clean_data,
     bucket = "my-project-data",
     object = "processed/clean_data.csv"
   )
-)
-
-# With additional tar_target options
-tar_gcs_csv(
-  gcs_output,
-  processed_data,
-  bucket = "my-project-data",
-  object = "output/results.csv",
-  priority = 1
 )
 }
 

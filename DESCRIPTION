@@ -1,6 +1,6 @@
 Package: ojoutils
 Title: A Collection of Nifty Functions and Objects for OJO Analysts
-Version: 0.3.1
+Version: 0.3.1.9000
 Authors@R: c(
     person("Brancen", "Gregory", , "brancengregory@gmail.com", role = c("aut", "cre")),
     person("Andrew", "Bell", , "abell@okpolicy.org", role = "aut"),
@@ -13,6 +13,7 @@ Imports:
     arrow,
     cli,
     dbplyr,
+    digest (>= 0.6.33),
     dplyr,
     fs,
     gargle,
@@ -20,26 +21,34 @@ Imports:
     gh,
     glue,
     googleCloudStorageR,
+    httr2 (>= 1.0.4),
     janitor,
+    lifecycle,
     lubridate,
     nanoarrow,
+    openssl,
+    purrr (>= 1.0.0),
     processx,
     quarto,
     readr,
     renv,
     rlang,
+    stats,
     stringr,
     targets,
     tidyr,
     usethis,
     withr
 Suggests:
+    fastexcel,
     knitr,
     rmarkdown,
     testthat (>= 3.0.0),
     tibble,
     knitr,
     rmarkdown
+Remotes:
+    anthonyokc/fastexcel
 Config/testthat/edition: 3
 VignetteBuilder: knitr
 URL: https://openjusticeok.github.io/ojoutils/

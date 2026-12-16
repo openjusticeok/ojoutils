@@ -52,7 +52,7 @@ remotes::install_github("openjusticeok/ojoutils")
 
 ### Google Cloud Storage (GCS)
 
-- `gcs_auth_bucket()` - Authenticate with GCS and set default bucket
+- `gcs_auth_bucket()` - Deprecated: the other GCS helpers sign in on each call
 - `gcs_read_csv()` - Read CSV files from GCS using Arrow
 - `gcs_write_csv()` - Write CSV files to GCS
 - `gcs_list_objects()` - List objects in a GCS bucket

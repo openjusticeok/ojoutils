@@ -3,15 +3,24 @@
 export(count_interval)
 export(describe_change)
 export(gcs_auth_bucket)
+export(gcs_download_raw)
 export(gcs_list_objects)
+export(gcs_open_dataset)
 export(gcs_read_csv)
+export(gcs_read_excel)
+export(gcs_read_parquet)
+export(gcs_token)
+export(gcs_upload_raw)
 export(gcs_write_csv)
+export(gcs_write_parquet)
 export(limit)
 export(ojo_counties)
 export(ojo_create_project)
 export(ojo_parse_county)
 export(ojo_use_template)
+export(parquet_raw)
 export(tar_gcs_csv)
+export(tar_gcs_parquet)
 importFrom(arrow,
   as_arrow_table,
   read_csv_arrow,
@@ -27,7 +36,6 @@ importFrom(dplyr,
   group_by,
   if_else,
   mutate,
-  pull,
   select,
   ungroup
 )
@@ -35,7 +43,6 @@ importFrom(fs,
   path_abs,
   path_wd
 )
-importFrom(gargle,token_fetch)
 importFrom(gert,
   git_add,
   git_commit,
@@ -45,9 +52,7 @@ importFrom(gh,gh)
 importFrom(glue,glue)
 importFrom(googleCloudStorageR,
   gcs_auth,
-  gcs_get_object,
-  gcs_global_bucket,
-  gcs_list_objects
+  gcs_global_bucket
 )
 importFrom(janitor,clean_names)
 importFrom(lubridate,
